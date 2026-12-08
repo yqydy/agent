@@ -1,0 +1,7 @@
+/artifacts/
+/project/university-party-ai/runtime/
+__pycache__/
+*.pyc
+.env
+.env.local
+.env.lite

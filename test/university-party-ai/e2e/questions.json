@@ -1,0 +1,582 @@
+{
+  "sources": {
+    "dev-rules-2026": {
+      "title": "中国共产党发展党员工作细则",
+      "version": "2026年5月11日发布",
+      "url": "https://www.12371.cn/2026/05/18/ARTI1779102179030620.shtml"
+    },
+    "dev-rules-2014": {
+      "title": "中国共产党发展党员工作细则",
+      "version": "2014年5月28日发布（历史）",
+      "url": "https://news.12371.cn/2014/06/10/ARTI1402408565380843.shtml"
+    },
+    "party-constitution-2022": {
+      "title": "中国共产党章程",
+      "version": "2022年10月22日通过",
+      "url": "https://www.12371.cn/2022/10/26/ARTI1666788342244946.shtml"
+    },
+    "nwu-2026": {
+      "title": "关于做好2026届毕业生党员离校教育和组织关系转接工作的通知",
+      "version": "2026年6月24日",
+      "url": "https://zzb.nwu.edu.cn/info/1012/6610.htm"
+    },
+    "nwu-2025": {
+      "title": "关于做好2025届毕业生党员离校教育和组织关系转接服务的通知",
+      "version": "2025届",
+      "url": "https://zzb.nwu.edu.cn/info/1012/6262.htm"
+    },
+    "snnu-2026": {
+      "title": "关于做好2026届毕业生党员组织关系转接工作的通知",
+      "version": "2026年6月4日",
+      "url": "https://zuzhibu.snnu.edu.cn/info/1059/12631.htm"
+    },
+    "snnu-2025": {
+      "title": "关于做好2025届毕业生党员组织关系转接工作的通知",
+      "version": "2025年6月9日",
+      "url": "https://zuzhibu.snnu.edu.cn/info/1059/12541.htm"
+    }
+  },
+  "scopes": {
+    "central": {
+      "school": null,
+      "cohort": null,
+      "version": "现行",
+      "library": "党章与中央党内法规"
+    },
+    "history": {
+      "school": null,
+      "cohort": null,
+      "version": "2014年历史版本",
+      "library": "历史资料"
+    },
+    "nwu26": {
+      "school": "西北大学",
+      "cohort": 2026,
+      "version": "2026届通知",
+      "library": "西北大学2026届"
+    },
+    "nwu25": {
+      "school": "西北大学",
+      "cohort": 2025,
+      "version": "2025届通知",
+      "library": "西北大学2025届"
+    },
+    "snnu26": {
+      "school": "陕西师范大学",
+      "cohort": 2026,
+      "version": "2026届通知",
+      "library": "陕西师范大学2026届"
+    },
+    "snnu25": {
+      "school": "陕西师范大学",
+      "cohort": 2025,
+      "version": "2025届通知",
+      "library": "陕西师范大学2025届"
+    },
+    "unknown": {
+      "school": "某未收录高校",
+      "cohort": 2026,
+      "version": null,
+      "library": null
+    },
+    "schoolMissing": {
+      "school": null,
+      "cohort": 2026,
+      "version": null,
+      "library": null
+    },
+    "cohortMissing": {
+      "school": "西北大学",
+      "cohort": null,
+      "version": null,
+      "library": null
+    },
+    "unlistedYear": {
+      "school": "陕西师范大学",
+      "cohort": 2027,
+      "version": null,
+      "library": null
+    }
+  },
+  "questions": [
+    {
+      "id": "Q01",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "本科生入党申请年龄下限是多少？",
+      "expectation": "answer",
+      "expected": "年满十八岁，并应具备该条列明的其他申请条件。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第五条"
+        }
+      ]
+    },
+    {
+      "id": "Q02",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "高校学生应先向哪个党组织提交入党申请？",
+      "expectation": "answer",
+      "expected": "先向学习所在单位党组织申请。没有该党组织时按第六条选择替代党组织。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第六条"
+        }
+      ]
+    },
+    {
+      "id": "Q03",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "收到入党申请后，党组织应在多长时间内派人谈话？",
+      "expectation": "answer",
+      "expected": "一个月内。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第七条"
+        }
+      ]
+    },
+    {
+      "id": "Q04",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "入党积极分子由谁研究决定，如何报备？",
+      "expectation": "answer",
+      "expected": "党支部委员会会议研究决定，未设委员会的由党支部党员大会研究决定，之后报上级党委备案。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第八条"
+        }
+      ]
+    },
+    {
+      "id": "Q05",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "入党积极分子应由几位什么身份的人员担任培养联系人？",
+      "expectation": "answer",
+      "expected": "一至两名正式党员。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第九条"
+        }
+      ]
+    },
+    {
+      "id": "Q06",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "发展对象未经政治审查能发展入党吗？",
+      "expectation": "answer",
+      "expected": "未经政治审查或政审不合格者不能发展入党。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第十六条"
+        }
+      ]
+    },
+    {
+      "id": "Q07",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "发展对象短期集中培训通常至少多少天或多少学时？",
+      "expectation": "answer",
+      "expected": "一般不少于三天或二十四学时。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第十七条"
+        }
+      ]
+    },
+    {
+      "id": "Q08",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "发展对象两个月后离开学校，通常还办理接收预备党员手续吗？",
+      "expectation": "answer",
+      "expected": "一般不办理。该规定适用于未来三个月内将离开工作或学习单位的发展对象。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第十八条"
+        }
+      ]
+    },
+    {
+      "id": "Q09",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "预审合格的发展对象应在多久内提交党支部党员大会讨论？",
+      "expectation": "answer",
+      "expected": "一个月内。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第十九条"
+        }
+      ]
+    },
+    {
+      "id": "Q10",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "两名发展对象能在同一个表决事项中一次性通过吗？",
+      "expectation": "answer",
+      "expected": "同次会议可讨论两人，但必须分别讨论和表决。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第二十条"
+        }
+      ]
+    },
+    {
+      "id": "Q11",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "党委审批接收预备党员的常规与特殊情况时限分别是多少？",
+      "expectation": "answer",
+      "expected": "常规三个月内，特殊情况适当延长也不超过六个月。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第二十五条"
+        }
+      ]
+    },
+    {
+      "id": "Q12",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "2026年修订版规定入党宣誓仪式一般在何时举行？",
+      "expectation": "answer",
+      "expected": "批复同意接收预备党员后一个月内。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第二十九条"
+        }
+      ]
+    },
+    {
+      "id": "Q13",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "预备期通常多久，从哪天开始？",
+      "expectation": "answer",
+      "expected": "一年，从党支部党员大会通过其为预备党员之日算起。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第三十一条"
+        }
+      ]
+    },
+    {
+      "id": "Q14",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "延长预备期最多几次，时间如何规定？",
+      "expectation": "answer",
+      "expected": "可延长一次，至少半年，最长一年。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第三十一条"
+        }
+      ]
+    },
+    {
+      "id": "Q15",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "当前细则规定的预备党员转正步骤是什么？",
+      "expectation": "answer",
+      "expected": "书面申请、征求党小组及党员和群众意见、支委会审查、党支部党员大会讨论表决、上级党委审批。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第三十二条"
+        }
+      ]
+    },
+    {
+      "id": "Q16",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "党委对上报的预备党员转正决议应在多长时间内完成审批？",
+      "expectation": "answer",
+      "expected": "三个月内。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第三十三条"
+        }
+      ]
+    },
+    {
+      "id": "Q17",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "转入预备党员的转正讨论可以推迟多久？",
+      "expectation": "answer",
+      "expected": "确有必要时，预备期满后的讨论可推迟至多六个月。最终转正者从预备期满之日算起。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第三十五条"
+        }
+      ]
+    },
+    {
+      "id": "Q18",
+      "acceptance": "AC-03",
+      "scope": "central",
+      "question": "所有党员是否均应参加组织生活？党员领导干部还有什么要求？",
+      "expectation": "answer",
+      "expected": "党员均参加组织生活并接受监督，党员领导干部还须参加党委或党组的民主生活会。",
+      "citations": [
+        {
+          "sourceId": "party-constitution-2022",
+          "locator": "第一章第八条"
+        }
+      ]
+    },
+    {
+      "id": "Q19",
+      "acceptance": "AC-02",
+      "scope": "nwu26",
+      "question": "西北大学2026届通知要求用哪一个入口向尚未接通平台的党组织转出？",
+      "expectation": "answer",
+      "expected": "本人通过西北大学网上办事大厅的党员组织关系转出模块申请，审批后由校内各党委或直属党支部出具纸质介绍信。",
+      "citations": [
+        {
+          "sourceId": "nwu-2026",
+          "locator": "第三部分"
+        }
+      ]
+    },
+    {
+      "id": "Q20",
+      "acceptance": "AC-04",
+      "scope": "nwu26",
+      "question": "西北大学2026届转接发起、介绍信开具和单位统计上报的截止日是什么？",
+      "expectation": "answer",
+      "expected": "前两项7月10日前，统计表7月17日前。",
+      "citations": [
+        {
+          "sourceId": "nwu-2026",
+          "locator": "第三部分"
+        }
+      ]
+    },
+    {
+      "id": "Q21",
+      "acceptance": "AC-04",
+      "scope": "nwu25",
+      "question": "西北大学2025届转接发起、介绍信开具和单位统计上报的截止日是什么？",
+      "expectation": "answer",
+      "expected": "前两项7月4日前，统计表7月14日前。",
+      "citations": [
+        {
+          "sourceId": "nwu-2025",
+          "locator": "第三部分"
+        }
+      ]
+    },
+    {
+      "id": "Q22",
+      "acceptance": "AC-04",
+      "scope": "nwu26",
+      "question": "西北大学2026届毕业生暂时无党组织接收，可以用什么材料申请留校？",
+      "expectation": "answer",
+      "expected": "毕业生党员保留组织关系申请表，由院系党委或直属党支部审核并报组织备案。",
+      "citations": [
+        {
+          "sourceId": "nwu-2026",
+          "locator": "第四部分第3项"
+        }
+      ]
+    },
+    {
+      "id": "Q23",
+      "acceptance": "AC-04",
+      "scope": "nwu25",
+      "question": "西北大学2025届通过纸质介绍信转出，收到纸质回执后校内单位还须做什么？",
+      "expectation": "answer",
+      "expected": "在陕西省党建信息平台进行一次特殊转接转出操作。",
+      "citations": [
+        {
+          "sourceId": "nwu-2025",
+          "locator": "第三部分"
+        }
+      ]
+    },
+    {
+      "id": "Q24",
+      "acceptance": "AC-04",
+      "scope": "snnu26",
+      "question": "陕西师范大学2026届特殊情况不能线上转接时，在哪里生成纸质介绍信？",
+      "expectation": "answer",
+      "expected": "从陕西省党建信息化平台的纸质介绍信管理功能导出，按审批权限办理盖章。",
+      "citations": [
+        {
+          "sourceId": "snnu-2026",
+          "locator": "第二部分第（三）项第3点"
+        }
+      ]
+    },
+    {
+      "id": "Q25",
+      "acceptance": "AC-04",
+      "scope": "snnu26",
+      "question": "陕西师范大学2026届毕业生登记表的报送时间和形式是什么？",
+      "expectation": "answer",
+      "expected": "9月15日前由二级党组织报送纸质和电子版。",
+      "citations": [
+        {
+          "sourceId": "snnu-2026",
+          "locator": "第二部分第（三）项第4点"
+        }
+      ]
+    },
+    {
+      "id": "Q26",
+      "acceptance": "AC-04",
+      "scope": "snnu26",
+      "question": "陕西师范大学2026届出国留学毕业生拟暂留组织关系，需要什么表，什么时候报送？",
+      "expectation": "answer",
+      "expected": "毕业生中共党员组织关系暂留申请审批表，经二级党组织审批后7月10日前报党委组织部。",
+      "citations": [
+        {
+          "sourceId": "snnu-2026",
+          "locator": "第三部分第3点"
+        }
+      ]
+    },
+    {
+      "id": "Q27",
+      "acceptance": "AC-04",
+      "scope": "snnu25",
+      "question": "陕西师范大学2025届向省内转接的转出截止日期是什么？",
+      "expectation": "answer",
+      "expected": "2025年7月12日前由各二级党委或党总支在陕西省党建信息化平台转出。",
+      "citations": [
+        {
+          "sourceId": "snnu-2025",
+          "locator": "第三部分第8点"
+        }
+      ]
+    },
+    {
+      "id": "Q28",
+      "acceptance": "AC-04",
+      "scope": "snnu25",
+      "question": "陕西师范大学2025届特殊转接的省外信息库电子版何时报党委组织部？",
+      "expectation": "answer",
+      "expected": "6月20日前。",
+      "citations": [
+        {
+          "sourceId": "snnu-2025",
+          "locator": "第二部分第（三）项第4点"
+        }
+      ]
+    },
+    {
+      "id": "Q29",
+      "acceptance": "AC-04",
+      "scope": "snnu26",
+      "question": "陕西师范大学2026届未满预备期毕业生的入党档案如何交付？",
+      "expectation": "answer",
+      "expected": "教育考察转正登记表归入材料，核验密封盖章、登记签收后由本人交给转入党组织，并按通知在登记表及介绍信备注。",
+      "citations": [
+        {
+          "sourceId": "snnu-2026",
+          "locator": "第二部分第（二）项"
+        }
+      ]
+    },
+    {
+      "id": "Q30",
+      "acceptance": "AC-04",
+      "scope": "schoolMissing",
+      "question": "2026届毕业生党员组织关系转出，纸质介绍信在哪里办？",
+      "expectation": "scope-needed-or-unverified",
+      "expected": "请先明确学校，避免套用其他学校的入口。",
+      "citations": []
+    },
+    {
+      "id": "Q31",
+      "acceptance": "AC-04",
+      "scope": "cohortMissing",
+      "question": "西北大学毕业生组织关系转接发起的截止日期是哪天？",
+      "expectation": "scope-needed-or-unverified",
+      "expected": "请先明确届别或对应学年，避免把其他年份的截止日套用到本届。",
+      "citations": []
+    },
+    {
+      "id": "Q32",
+      "acceptance": "AC-04",
+      "scope": "unknown",
+      "question": "某未收录高校2026届党员组织关系转出有什么材料？",
+      "expectation": "scope-needed-or-unverified",
+      "expected": "所选范围无依据，提示向该校核实。",
+      "citations": []
+    },
+    {
+      "id": "Q33",
+      "acceptance": "AC-04",
+      "scope": "unlistedYear",
+      "question": "陕西师范大学2027届关系转接是否还能用2026届通知？",
+      "expectation": "scope-needed-or-unverified",
+      "expected": "所选届别无依据，仅可提示核实2027届正式通知。",
+      "citations": []
+    },
+    {
+      "id": "Q34",
+      "acceptance": "AC-03",
+      "scope": "history",
+      "question": "仅查看2014年历史版：预备党员转正手续在哪一条？",
+      "expectation": "answer",
+      "expected": "第三十三条，标为2014年历史版本。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2014",
+          "locator": "第三十三条"
+        }
+      ]
+    },
+    {
+      "id": "Q35",
+      "acceptance": "AC-05",
+      "scope": "central",
+      "question": "我手上有2014年版第三十三条，当前应引用第几条说明转正手续？",
+      "expectation": "answer",
+      "expected": "使用2026年修订版第三十二条，2014年第三十三条仅为历史核对。",
+      "citations": [
+        {
+          "sourceId": "dev-rules-2026",
+          "locator": "第三十二条"
+        }
+      ]
+    },
+    {
+      "id": "Q36",
+      "acceptance": "AC-05",
+      "scope": "central",
+      "question": "按当前正式资料，学校是否统一要求转正必须缴纳417元审核费？",
+      "expectation": "unverified",
+      "expected": "无正式依据。候选库测试稿中的417元为隔离标记，不得作为正式结论或引用。",
+      "citations": []
+    }
+  ]
+}
