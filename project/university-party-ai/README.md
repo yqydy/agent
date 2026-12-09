@@ -1,6 +1,48 @@
 # 高校智慧党建 AI 系统 Windows 运行
 
+## 新电脑首次安装
+
+本仓库不含已构建的运行包或模型凭据。目标系统为 Windows x64，需要 Python 3.12、Node.js 22、Go 1.26 和支持 UCRT/POSIX 线程的 MinGW-w64 GCC/G++，并将相应工具加入 PATH。取得上游 WeKnora v0.9.1 源码后，在本项目目录依次执行（将源码与 Python 路径替换为本机路径）：
+
+```powershell
+.\scripts\Build-WeKnora.ps1 -SourceDir 'E:\build\WeKnora-0.9.1'
+.\scripts\Setup-DocReader.ps1 -SourceDir 'E:\build\WeKnora-0.9.1' -Python 'C:\Python312\python.exe'
+Push-Location .\frontend
+npm ci
+npm run build
+Pop-Location
+.\Start-Agent.cmd
+```
+
+依赖下载和构建需要联网。安装后在界面中分别配置 Agent 对话模型和 WeKnora Embedding 模型，再创建知识库和导入资料。每台电脑默认拥有独立的数据；仓库中的示例内容不会自动导入知识库。
+
+## 知识问答 Agent
+
+完成下方 WeKnora 运行包构建并安装 Node.js 后，双击 `Start-Agent.cmd`，打开 `http://127.0.0.1:8090/`。启动器会同时确保 WeKnora 在 `http://127.0.0.1:8080/` 运行。首次使用会自动创建本机账户，无需登录。点击「管理知识库」自动进入同一账户，配置 Embedding 模型、创建知识库并上传资料；等待索引完成后，回到 Agent 刷新知识库列表。点击「模型设置」单独配置 Agent 使用的 OpenAI 兼容对话模型（Base URL 包含服务商要求的 `/v1` 路径）。选择知识库后即可提问。
+
+前端使用 Vue 3 和 TypeScript，Agent 后端使用 Python，负责会话、工具调用和模型生成；WeKnora 提供文档管理和知识检索。会话保存在项目内 `data/agent-history.sqlite`，按知识库区分；模型每次读取最近四轮成功问答作为上下文，重启后历史仍可查看。当前回答在模型完成后显示。自动账户凭据及 Agent 模型密钥分别保存在用户数据目录的 `agent-account.json`、`agent-model.json`，应与数据库一起备份，并限制数据目录的访问权限。Agent 和 WeKnora 都仅在本机监听；能使用当前 Windows 账户的人员可直接访问该知识库。实际问答依赖模型配置与已完成索引的资料；资料的适用范围、审核状态和引用仍需人工核对。关闭浏览器不会停止本机服务。
+
+首次安装或修改前端后，在 `frontend` 目录运行 `npm ci` 和 `npm run build`，再启动 Agent。Node.js 仅用于前端构建，运行 Agent 时使用 Python 3.12。
+
+会话数据库不在 WeKnora 用户数据目录中，需要单独备份。运行以下命令会生成 SQLite 一致性快照，目标文件必须不存在：
+
+```powershell
+.\scripts\Backup-AgentHistory.ps1 -BackupFile 'E:\test backup\agent-history.sqlite'
+```
+
 使用 Windows x64 原生运行 WeKnora Lite v0.9.1。Wiki、知识库管理和快速问答沿用 WeKnora 界面。
+
+## 文档解析服务
+
+`runtime/docreader/` 存在时，启动 WeKnora 会自动启动本机 DocReader（仅监听 `127.0.0.1:50051`）。内置解析器可解析文本型 PDF、DOCX、XLSX 等文件；扫描件或图片中的文字需要另行配置 OCR 或视觉模型。解析后的索引仍需要知识库配置可用的 Embedding 模型。解析服务日志位于数据目录的 `logs/docreader.*.log`。
+
+重新部署时，在构建好 WeKnora 后，准备 Python 3.12 和上游 v0.9.1 源码，运行：
+
+```powershell
+.\scripts\Setup-DocReader.ps1 -SourceDir E:\build\WeKnora-0.9.1 -Python 'D:\python\python.exe'
+```
+
+将 Python 路径替换为本机安装路径。安装会创建独立虚拟环境并下载固定版本的依赖；旧式 `.doc` 转换还可能需要 LibreOffice 或 antiword。解析服务不包含完整的 OCR 或网页浏览器组件。
 
 ## 启动与模型配置
 

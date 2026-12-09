@@ -1,7 +1,12 @@
 /artifacts/
 /project/university-party-ai/runtime/
+/project/university-party-ai/data/
+/project/university-party-ai/frontend/node_modules/
+/project/university-party-ai/frontend/dist/
 __pycache__/
 *.pyc
 .env
 .env.local
 .env.lite
+agent-account.json
+agent-model.json

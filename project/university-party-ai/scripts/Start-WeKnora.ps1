@@ -13,6 +13,10 @@ if (-not $PackageDir) { $PackageDir = $DefaultPackageDir }
 $DataDir = Get-AbsolutePath $DataDir
 $PackageDir = Get-AbsolutePath $PackageDir
 Assert-SeparateDirectories $DataDir $PackageDir
+$readerPython = Join-Path $PackageDir 'docreader/venv/Scripts/python.exe'
+if (Test-Path -LiteralPath $readerPython -PathType Leaf) {
+    & (Join-Path $PSScriptRoot 'Start-DocReader.ps1') -PackageDir $PackageDir -DataDir $DataDir
+}
 
 $executable = Join-Path $PackageDir 'WeKnora-lite.exe'
 foreach ($required in @($executable, (Join-Path $PackageDir 'web/index.html'), (Join-Path $PackageDir 'config/config.yaml'))) {
@@ -68,7 +72,9 @@ try {
             GIN_MODE = 'release'
             NEO4J_ENABLE = 'false'
             WEKNORA_SANDBOX_MODE = 'disabled'
+            CONVERSATION_SUMMARY_MAX_COMPLETION_TOKENS = '8192'
         }
+        if (Test-Path -LiteralPath $readerPython -PathType Leaf) { $environment.DOCREADER_ADDR = '127.0.0.1:50051'; $environment.DOCREADER_TRANSPORT = 'grpc' }
         $previous = @{}
         try {
             foreach ($key in $environment.Keys) {
