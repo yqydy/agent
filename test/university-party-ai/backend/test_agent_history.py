@@ -51,6 +51,33 @@ class AgentHistoryTests(unittest.TestCase):
         saved = agent.read_session(session['id'])
         self.assertEqual([x['status'] for x in saved['messages']], ['failed', 'failed'])
 
+    def test_web_fallback_and_persisted_source(self):
+        agent = self.agent
+        session = agent.create_session('kb-1')
+        ref = {'knowledge_title': '网页', 'content': '网页摘要', 'url': 'https://example.com/a', 'source': 'web'}
+        with mock.patch.object(agent, 'knowledge_search', return_value=[]), mock.patch.object(agent, 'web_search', return_value=[ref]) as search, mock.patch.object(agent, 'call', return_value={'choices': [{'message': {'content': '联网回答【资料1】'}}]}) as model:
+            result = agent.answer({'query': '问题', 'knowledgeBaseId': 'kb-1', 'sessionId': session['id']})
+            search.assert_called_once_with('问题')
+            self.assertIn('联网搜索摘要', model.call_args.args[1]['messages'][0]['content'])
+        self.assertEqual(result['references'][0]['url'], ref['url'])
+        self.assertEqual(agent.read_session(session['id'])['messages'][-1]['references'][0]['url'], ref['url'])
+
+    def test_knowledge_hit_skips_web(self):
+        agent = self.agent
+        with mock.patch.object(agent, 'knowledge_search', return_value=[{'knowledge_title': '资料', 'content': '依据'}]), mock.patch.object(agent, 'web_search') as web, mock.patch.object(agent, 'call', return_value={'choices': [{'message': {'content': '回答'}}]}):
+            agent.answer({'query': '问题', 'knowledgeBaseId': 'kb-1'})
+            web.assert_not_called()
+
+    def test_web_empty_and_unavailable(self):
+        agent = self.agent
+        with mock.patch.object(agent, 'knowledge_search', return_value=[]), mock.patch.object(agent, 'web_search', return_value=[]), mock.patch.object(agent, 'call') as model:
+            result = agent.answer({'query': '问题', 'knowledgeBaseId': 'kb-1'})
+            self.assertIn('均未找到', result['answer'])
+            model.assert_not_called()
+        with mock.patch.object(agent, 'call', side_effect=OSError('offline')):
+            with self.assertRaisesRegex(ValueError, '联网搜索服务不可用'):
+                agent.web_search('问题')
+
 
 if __name__ == '__main__':
     unittest.main()

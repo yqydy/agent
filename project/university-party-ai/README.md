@@ -22,6 +22,10 @@ Pop-Location
 
 前端使用 Vue 3 和 TypeScript，Agent 后端使用 Python，负责会话、工具调用和模型生成；WeKnora 提供文档管理和知识检索。会话保存在项目内 `data/agent-history.sqlite`，按知识库区分；模型每次读取最近四轮成功问答作为上下文，重启后历史仍可查看。当前回答在模型完成后显示。自动账户凭据及 Agent 模型密钥分别保存在用户数据目录的 `agent-account.json`、`agent-model.json`，应与数据库一起备份，并限制数据目录的访问权限。Agent 和 WeKnora 都仅在本机监听；能使用当前 Windows 账户的人员可直接访问该知识库。实际问答依赖模型配置与已完成索引的资料；资料的适用范围、审核状态和引用仍需人工核对。关闭浏览器不会停止本机服务。
 
+知识库检索返回空结果时，Agent 会将问题发送至本机 open-websearch 插件，使用联网搜索摘要生成回答，并显示可打开的网页来源。搜索会向外部搜索引擎发送问题，请勿输入不宜外发的内容。搜索失败或无可用摘要时会明确提示；知识库返回了不相关结果时，当前不会自动判断其相关性或触发联网搜索。联网摘要可能不完整，应核对原文及适用范围。
+
+联网搜索需要 Node.js，以及将 `open-websearch-plugin-1.0.0.zip` 和配套 `open-websearch-toolkit-1.0.0.zip` 解压到本项目 `runtime/`，使其分别位于 `runtime/open-websearch-plugin-1.0.0/` 和 `runtime/open-websearch-toolkit-1.0.0/`。启动 Agent 前，在 PowerShell 中运行 `runtime/open-websearch-plugin-1.0.0/start.ps1 -ToolkitServer (Resolve-Path runtime/open-websearch-toolkit-1.0.0/server)`，并保持该窗口运行。插件默认使用本机 3210 和 8317 端口；此用途不需要配置插件的模型地址。搜索服务不可用不会阻止知识库问答，但空结果时将提示搜索不可用。`runtime/` 不随 Git 提交，迁移或重新打包时需另行安装并核对依赖许可。已在运行的 Agent 需重启才能加载更新。
+
 首次安装或修改前端后，在 `frontend` 目录运行 `npm ci` 和 `npm run build`，再启动 Agent。Node.js 仅用于前端构建，运行 Agent 时使用 Python 3.12。
 
 会话数据库不在 WeKnora 用户数据目录中，需要单独备份。运行以下命令会生成 SQLite 一致性快照，目标文件必须不存在：
