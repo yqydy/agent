@@ -48,8 +48,15 @@ def db_session(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+    """Idempotently add a column to an existing SQLite table if missing."""
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
+
 def init_db(db_path: Path | None = None) -> None:
-    """Initialize all relational tables, indexes, and FTS5 virtual table."""
+    """Initialize all relational tables, indexes, and FTS5 virtual tables."""
     config.ensure_dirs()
     with db_session(db_path) as conn:
         conn.executescript(
@@ -58,10 +65,13 @@ def init_db(db_path: Path | None = None) -> None:
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 type TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'custom',
+                source TEXT NOT NULL DEFAULT 'remote',
                 base_url TEXT NOT NULL DEFAULT '',
                 model_name TEXT NOT NULL DEFAULT '',
                 api_key TEXT NOT NULL DEFAULT '',
                 dimension INTEGER NOT NULL DEFAULT 0,
+                verified_at TEXT NOT NULL DEFAULT '',
                 is_default INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -75,10 +85,17 @@ def init_db(db_path: Path | None = None) -> None:
                 embedding_model_id TEXT NOT NULL DEFAULT '',
                 chat_model_id TEXT NOT NULL DEFAULT '',
                 vlm_model_id TEXT NOT NULL DEFAULT '',
+                embedding_dimension INTEGER NOT NULL DEFAULT 0,
+                is_initialized INTEGER NOT NULL DEFAULT 1,
                 chunking_config_json TEXT NOT NULL,
                 indexing_config_json TEXT NOT NULL,
                 ocr_config_json TEXT NOT NULL,
                 question_gen_config_json TEXT NOT NULL,
+                wiki_config_json TEXT NOT NULL DEFAULT '{"enabled":true,"auto_compile":false}',
+                extract_config_json TEXT NOT NULL DEFAULT '{"enabled":false,"tags":["包含","属于","适用于","前置步骤","依据"],"text":"","nodes":[],"relations":[]}',
+                auto_tag_config_json TEXT NOT NULL DEFAULT '{"enabled":false}',
+                profile_config_json TEXT NOT NULL DEFAULT '{"enabled":true}',
+                generated_profile TEXT NOT NULL DEFAULT '',
                 is_pinned INTEGER NOT NULL DEFAULT 0,
                 pinned_at TEXT,
                 created_at TEXT NOT NULL,
@@ -94,6 +111,16 @@ def init_db(db_path: Path | None = None) -> None:
                 UNIQUE(kb_id, name)
             );
 
+            CREATE TABLE IF NOT EXISTS doc_folders (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                parent_path TEXT NOT NULL DEFAULT '/',
+                created_at TEXT NOT NULL,
+                UNIQUE(kb_id, path)
+            );
+
             CREATE TABLE IF NOT EXISTS documents (
                 id TEXT PRIMARY KEY,
                 kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
@@ -105,7 +132,10 @@ def init_db(db_path: Path | None = None) -> None:
                 file_hash TEXT NOT NULL DEFAULT '',
                 stored_path TEXT NOT NULL DEFAULT '',
                 source_url TEXT NOT NULL DEFAULT '',
+                folder_path TEXT NOT NULL DEFAULT '/',
                 tag_id TEXT DEFAULT '',
+                tag_ids_json TEXT NOT NULL DEFAULT '[]',
+                profile_json TEXT NOT NULL DEFAULT '{}',
                 parse_status TEXT NOT NULL DEFAULT 'unprocessed',
                 progress_stage TEXT NOT NULL DEFAULT '',
                 error_message TEXT NOT NULL DEFAULT '',
@@ -156,12 +186,121 @@ def init_db(db_path: Path | None = None) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_chunk_revisions_chunk ON chunk_revisions(chunk_id, created_at DESC);
 
+            CREATE TABLE IF NOT EXISTS chunk_images (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                chunk_id TEXT NOT NULL DEFAULT '',
+                page_no INTEGER NOT NULL DEFAULT 0,
+                file_path TEXT NOT NULL,
+                mime_type TEXT NOT NULL DEFAULT 'image/png',
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                ocr_text TEXT NOT NULL DEFAULT '',
+                caption TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chunk_images_kb ON chunk_images(kb_id, doc_id);
+
             CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                 chunk_id UNINDEXED,
                 kb_id UNINDEXED,
                 doc_id UNINDEXED,
                 tokenized_content
             );
+
+            CREATE TABLE IF NOT EXISTS wiki_folders (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                parent_id TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS wiki_pages (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                folder_id TEXT NOT NULL DEFAULT '',
+                slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                out_links_json TEXT NOT NULL DEFAULT '[]',
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'published',
+                tokenized_content TEXT NOT NULL DEFAULT '',
+                embedding BLOB,
+                embedding_dim INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(kb_id, slug)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_wiki_pages_kb ON wiki_pages(kb_id);
+
+            CREATE TABLE IF NOT EXISTS wiki_page_revisions (
+                id TEXT PRIMARY KEY,
+                page_id TEXT NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+                version INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'manual',
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_wiki_revisions_page ON wiki_page_revisions(page_id, version DESC);
+
+            CREATE TABLE IF NOT EXISTS wiki_page_issues (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                page_id TEXT NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+                issue_type TEXT NOT NULL,
+                target_slug TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS wiki_pages_fts USING fts5(
+                page_id UNINDEXED,
+                kb_id UNINDEXED,
+                tokenized_content
+            );
+
+            CREATE TABLE IF NOT EXISTS graph_entities (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                entity_type TEXT NOT NULL DEFAULT '概念',
+                description TEXT NOT NULL DEFAULT '',
+                attributes_json TEXT NOT NULL DEFAULT '{}',
+                source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                source_chunk_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(kb_id, name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_graph_entities_kb ON graph_entities(kb_id);
+
+            CREATE TABLE IF NOT EXISTS graph_relations (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                source_entity_id TEXT NOT NULL REFERENCES graph_entities(id) ON DELETE CASCADE,
+                target_entity_id TEXT NOT NULL REFERENCES graph_entities(id) ON DELETE CASCADE,
+                relation_type TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                weight REAL NOT NULL DEFAULT 1.0,
+                source_chunk_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_graph_relations_kb ON graph_relations(kb_id);
 
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -192,6 +331,21 @@ def init_db(db_path: Path | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
             """
         )
+
+        # Idempotent column upgrades for existing databases
+        _ensure_column(conn, "models", "provider", "TEXT NOT NULL DEFAULT 'custom'")
+        _ensure_column(conn, "models", "source", "TEXT NOT NULL DEFAULT 'remote'")
+        _ensure_column(conn, "models", "verified_at", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "knowledge_bases", "embedding_dimension", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "knowledge_bases", "is_initialized", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "knowledge_bases", "wiki_config_json", "TEXT NOT NULL DEFAULT '{\"enabled\":true,\"auto_compile\":false}'")
+        _ensure_column(conn, "knowledge_bases", "extract_config_json", "TEXT NOT NULL DEFAULT '{\"enabled\":false,\"tags\":[\"包含\",\"属于\",\"适用于\",\"前置步骤\",\"依据\"],\"text\":\"\",\"nodes\":[],\"relations\":[]}'")
+        _ensure_column(conn, "knowledge_bases", "auto_tag_config_json", "TEXT NOT NULL DEFAULT '{\"enabled\":false}'")
+        _ensure_column(conn, "knowledge_bases", "profile_config_json", "TEXT NOT NULL DEFAULT '{\"enabled\":true}'")
+        _ensure_column(conn, "knowledge_bases", "generated_profile", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "documents", "folder_path", "TEXT NOT NULL DEFAULT '/'")
+        _ensure_column(conn, "documents", "profile_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "documents", "tag_ids_json", "TEXT NOT NULL DEFAULT '[]'")
 
 
 def tokenize_for_fts(text: str) -> str:
@@ -276,6 +430,31 @@ def delete_doc_fts(conn: sqlite3.Connection, doc_id: str) -> None:
 def delete_kb_fts(conn: sqlite3.Connection, kb_id: str) -> None:
     """Remove all chunks belonging to a knowledge base from FTS5."""
     conn.execute("DELETE FROM chunks_fts WHERE kb_id = ?", (kb_id,))
+
+
+def sync_wiki_fts(
+    conn: sqlite3.Connection,
+    page_id: str,
+    kb_id: str,
+    tokenized_content: str,
+) -> None:
+    """Replace the FTS5 entry for a single Wiki page."""
+    conn.execute("DELETE FROM wiki_pages_fts WHERE page_id = ?", (page_id,))
+    if tokenized_content.strip():
+        conn.execute(
+            "INSERT INTO wiki_pages_fts (page_id, kb_id, tokenized_content) VALUES (?, ?, ?)",
+            (page_id, kb_id, tokenized_content),
+        )
+
+
+def delete_wiki_fts(conn: sqlite3.Connection, page_id: str) -> None:
+    """Remove a Wiki page from FTS5."""
+    conn.execute("DELETE FROM wiki_pages_fts WHERE page_id = ?", (page_id,))
+
+
+def delete_kb_wiki_fts(conn: sqlite3.Connection, kb_id: str) -> None:
+    """Remove all Wiki pages belonging to a knowledge base from FTS5."""
+    conn.execute("DELETE FROM wiki_pages_fts WHERE kb_id = ?", (kb_id,))
 
 
 def json_loads_safe(raw: str | None, default):

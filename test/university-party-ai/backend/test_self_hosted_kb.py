@@ -333,3 +333,317 @@ def test_chat_pipeline_sse_think_and_web_fallback(isolated_app, monkeypatch: pyt
         body2 = "".join(resp2.iter_text())
     assert '"used_web_fallback": true' in body2
     assert "新华网报道" in body2
+
+
+def test_folders_images_auto_tag_and_kb_profile(isolated_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    client, _ = isolated_app
+    from app.services import model_client
+
+    kb = client.post(
+        "/api/kbs",
+        json={
+            "name": "多模态与目录测试库",
+            "kb_type": "document",
+            "auto_tag_config": {"enabled": True},
+            "profile_config": {"enabled": True},
+        },
+    ).json()
+    kb_id = kb["id"]
+
+    # Create tag + folder
+    tag = client.post(f"/api/kbs/{kb_id}/tags", json={"name": "党章党规"}).json()
+    folder = client.post(f"/api/kbs/{kb_id}/folders", json={"name": "2026通知", "parent_path": "/"}).json()
+    assert folder["path"] == "/2026通知"
+
+    # Mock LLM for summary, doc profile, auto-tag, and KB profile
+    def mock_chat_sync(_cfg, messages, **_kw):
+        p = messages[-1]["content"]
+        if "候选标签列表" in p:
+            return '["党章党规"]'
+        if "结构化画像" in p:
+            return '{"topic":"党费收缴规范","doc_type":"制度规定","scope":"高校基层党组织","sample_questions":["党费标准是多少？"]}'
+        return "该文档规定了高校基层党组织党费收缴与管理要求。"
+
+    async def mock_chat_async(_cfg, messages, **_kw):
+        return "本知识库重点收录2026年高校党建制度与党费管理规范。"
+
+    monkeypatch.setattr(model_client, "chat_completion_sync", mock_chat_sync)
+    monkeypatch.setattr(model_client, "chat_completion", mock_chat_async)
+
+    # Create a PDF containing an embedded image (>= 64x64)
+    img = Image.new("RGB", (240, 120), color=(255, 255, 255))
+    ImageDraw.Draw(img).text((20, 40), "DUES 2026", fill=(0, 0, 0))
+    img_path = tmp_path / "embed.png"
+    img.save(img_path)
+
+    pdf_path = tmp_path / "dues.pdf"
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((40, 60), "关于高校党员党费收缴使用和管理的规定，各党支部应当按月足额收缴党费。", fontname="china-s")
+    page.insert_image(pymupdf.Rect(40, 100, 280, 220), filename=str(img_path))
+    pdf.save(pdf_path)
+    pdf.close()
+
+    up = client.post(
+        f"/api/kbs/{kb_id}/documents/upload",
+        data={"folder_path": "/2026通知", "relative_paths": json.dumps(["子目录/dues.pdf"])},
+        files=[("files", ("dues.pdf", pdf_path.read_bytes(), "application/pdf"))],
+    )
+    assert up.status_code == 200
+    doc_id = up.json()[0]["id"]
+
+    # Check folder hierarchy auto-created & recursive folder filter
+    folders = client.get(f"/api/kbs/{kb_id}/folders").json()
+    assert any(f["path"] == "/2026通知/子目录" for f in folders)
+    docs_in_folder = client.get(f"/api/kbs/{kb_id}/documents?folder_path=/2026通知").json()
+    assert len(docs_in_folder) == 1
+    assert docs_in_folder[0]["tag_id"] == tag["id"]
+    assert docs_in_folder[0]["profile"]["doc_type"] == "制度规定"
+
+    # Folder-scoped retrieval filter
+    hit_in = client.post(
+        "/api/retrieve-test",
+        json={"query": "党费收缴", "kb_ids": [kb_id], "folder_path": "/2026通知", "vector_threshold": 0.1, "keyword_threshold": 0.1},
+    ).json()
+    assert hit_in["hits"]
+    hit_out = client.post(
+        "/api/retrieve-test",
+        json={"query": "党费收缴", "kb_ids": [kb_id], "folder_path": "/其他目录", "vector_threshold": 0.1, "keyword_threshold": 0.1},
+    ).json()
+    assert hit_out["hits"] == []
+
+    # Check extracted image gallery & raw serving
+    imgs = client.get(f"/api/kbs/{kb_id}/images").json()
+    assert len(imgs) == 1
+    raw_img = client.get(imgs[0]["url"])
+    assert raw_img.status_code == 200
+    assert len(raw_img.content) > 50
+
+    # Generate KB AI profile
+    prof = client.post(f"/api/kbs/{kb_id}/profile/generate").json()
+    assert "2026年高校党建" in prof["generated_profile"]
+
+
+def test_wiki_full_lifecycle_and_rag(isolated_app, monkeypatch: pytest.MonkeyPatch):
+    client, _ = isolated_app
+    from app.services import model_client
+
+    kb = client.post("/api/kbs", json={"name": "Wiki全功能库", "kb_type": "document"}).json()
+    kb_id = kb["id"]
+
+    # Upload a source doc for AI compilation
+    client.post(
+        f"/api/kbs/{kb_id}/documents/manual",
+        json={"title": "发展党员细则", "content": "入党积极分子需经过一年以上培养教育，方可列为发展对象。"},
+    )
+    docs = client.get(f"/api/kbs/{kb_id}/documents").json()
+    doc_id = docs[0]["id"]
+
+    # Folder & pages CRUD with [[wikilink]]
+    wf = client.post(f"/api/kbs/{kb_id}/wiki/folders", json={"name": "核心流程"}).json()
+    p1 = client.post(
+        f"/api/kbs/{kb_id}/wiki/pages",
+        json={
+            "title": "发展党员总览",
+            "folder_id": wf["id"],
+            "content": "发展党员包含[[积极分子培养]]和[[未建页面词条]]两个重点环节。",
+        },
+    ).json()
+    p2 = client.post(
+        f"/api/kbs/{kb_id}/wiki/pages",
+        json={
+            "title": "积极分子培养",
+            "folder_id": wf["id"],
+            "content": "对入党积极分子指定一至两名正式党员作培养联系人，定期考察。",
+        },
+    ).json()
+    p3 = client.post(
+        f"/api/kbs/{kb_id}/wiki/pages",
+        json={"title": "孤立短页", "content": "太短了"},
+    ).json()
+
+    # Backlink check on p2
+    p2_detail = client.get(f"/api/wiki/pages/{p2['id']}").json()
+    assert any(b["id"] == p1["id"] for b in p2_detail["backlinks"])
+
+    # Revision & rollback check
+    client.patch(
+        f"/api/wiki/pages/{p2['id']}",
+        json={"content": "修改后的误内容", "note": "误操作"},
+    )
+    revs = client.get(f"/api/wiki/pages/{p2['id']}/revisions").json()
+    assert len(revs) == 2
+    v1_id = revs[-1]["id"]
+    rolled = client.post(f"/api/wiki/pages/{p2['id']}/rollback", json={"revision_id": v1_id}).json()
+    assert "培养联系人" in rolled["content"]
+
+    # Wiki Graph check
+    wgraph = client.get(f"/api/kbs/{kb_id}/wiki/graph").json()
+    assert len(wgraph["nodes"]) == 3
+    assert any(e["source"] == p1["id"] and e["target"] == p2["id"] for e in wgraph["edges"])
+
+    # Health issues scan & auto-fix
+    issues = client.post(f"/api/kbs/{kb_id}/wiki/issues/scan").json()
+    issue_types = {i["issue_type"] for i in issues}
+    assert "broken_link" in issue_types
+    assert "empty_content" in issue_types
+    assert "orphan_page" in issue_types
+
+    broken = next(i for i in issues if i["issue_type"] == "broken_link")
+    fix_res = client.post(f"/api/wiki/issues/{broken['id']}/fix", json={"action": "create_target"}).json()
+    assert fix_res["created_page"]["title"] == "未建页面词条"
+
+    # AI compile docs -> Wiki
+    async def mock_compile_chat(_cfg, messages, **_kw):
+        return '{"title":"AI整理：发展党员时间线","summary":"汇总培养期规定","content":"# 发展党员时间线\\n\\n参考 [[发展党员总览]]，积极分子需满一年培养教育。"}'
+
+    monkeypatch.setattr(model_client, "chat_completion", mock_compile_chat)
+    compiled = client.post(
+        f"/api/kbs/{kb_id}/wiki/compile",
+        json={"doc_ids": [doc_id], "folder_id": wf["id"]},
+    ).json()
+    assert compiled["title"] == "AI整理：发展党员时间线"
+    assert doc_id in compiled["source_doc_ids"]
+
+    # Wiki RAG retrieval
+    rt = client.post(
+        "/api/retrieve-test",
+        json={"query": "培养联系人", "kb_ids": [kb_id], "mode": "hybrid", "include_wiki": True, "vector_threshold": 0.1, "keyword_threshold": 0.1},
+    ).json()
+    assert any(h["chunk_type"] == "wiki" and "积极分子培养" in h["doc_title"] for h in rt["hits"])
+
+
+def test_knowledge_graph_extract_crud_and_graphrag(isolated_app, monkeypatch: pytest.MonkeyPatch):
+    client, _ = isolated_app
+    from app.services import model_client
+
+    kb = client.post(
+        "/api/kbs",
+        json={
+            "name": "GraphRAG测试库",
+            "kb_type": "document",
+            "indexing_config": {"vector_enabled": True, "keyword_enabled": True, "wiki_enabled": True, "graph_enabled": True},
+            "extract_config": {"enabled": True, "tags": ["前置阶段", "负责组织"], "text": ""},
+        },
+    ).json()
+    kb_id = kb["id"]
+
+    def mock_chat_sync(_cfg, messages, **_kw):
+        p = messages[-1]["content"]
+        if "知识图谱抽取助手" in p:
+            return json.dumps(
+                {
+                    "nodes": [
+                        {"name": "政治审查", "type": "阶段", "description": "确定发展对象前必须进行政治审查"},
+                        {"name": "基层党委", "type": "组织", "description": "负责审批预备党员"},
+                    ],
+                    "relations": [
+                        {"source": "基层党委", "type": "负责审批", "target": "政治审查", "description": "党委负责核查政审材料"},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        return "政治审查规定"
+
+    monkeypatch.setattr(model_client, "chat_completion_sync", mock_chat_sync)
+    client.post(
+        f"/api/kbs/{kb_id}/documents/manual",
+        json={"title": "政审工作要求", "content": "确定为发展对象前，党支部必须对其进行严格的政治审查，并报基层党委预审。"},
+    )
+
+    graph_data = client.get(f"/api/kbs/{kb_id}/graph").json()
+    assert len(graph_data["nodes"]) >= 2
+    assert any(e["label"] == "负责审批" for e in graph_data["edges"])
+
+    # Manual entity & relation CRUD
+    e_new = client.post(
+        f"/api/kbs/{kb_id}/graph/entities",
+        json={"name": "函调证明", "entity_type": "材料", "description": "政审所需外部证明材料"},
+    ).json()
+    pol_id = next(n["id"] for n in graph_data["nodes"] if n["title"] == "政治审查")
+    rel = client.post(
+        f"/api/kbs/{kb_id}/graph/relations",
+        json={"source_entity_id": pol_id, "target_entity_id": e_new["id"], "relation_type": "需要材料"},
+    ).json()
+    assert rel["relation_type"] == "需要材料"
+
+    # GraphRAG 1-hop boost during retrieval (query mentions 基层党委 -> reaches 政治审查 chunk!)
+    rt_graph = client.post(
+        "/api/retrieve-test",
+        json={
+            "query": "基层党委",
+            "kb_ids": [kb_id],
+            "mode": "hybrid",
+            "include_graph": True,
+            "vector_threshold": 0.99,
+            "keyword_threshold": 0.99,
+        },
+    ).json()
+    assert rt_graph["hits"]
+    assert "graph" in rt_graph["hits"][0]["match_sources"]
+
+
+def test_readiness_providers_chunk_preview_and_batch_ops(isolated_app):
+    client, _ = isolated_app
+
+    # 1. Provider presets & system readiness
+    providers = client.get("/api/models/providers").json()
+    assert any(p["id"] == "deepseek" for p in providers)
+    assert any(p["id"] == "ollama" and p["source"] == "local" for p in providers)
+
+    readiness = client.get("/api/system/readiness").json()
+    assert readiness["has_chat_model"] is True
+    assert readiness["has_embedding_model"] is True
+    assert readiness["rapidocr_ready"] is True
+    assert readiness["ready_for_kb"] is True
+    assert readiness["ready_for_chat"] is True
+
+    # 2. Live chunk preview before uploading
+    prev = client.post(
+        "/api/chunk-preview",
+        json={
+            "text": "# 第一章 总则\n" + ("党员应当履行义务。" * 20) + "\n\n# 第二章 组织\n" + ("支部大会每季度召开一次。" * 20),
+            "chunk_size": 150,
+            "chunk_overlap": 20,
+        },
+    ).json()
+    assert prev["total"] >= 3
+    assert any("第一章 总则" in c["section_title"] for c in prev["chunks"])
+
+    # 3. Create KB via initialization wizard payload with preset tags & wiki folders
+    kb = client.post(
+        "/api/kbs",
+        json={
+            "name": "向导初始化库",
+            "kb_type": "document",
+            "preset_tags": ["党章党规", "组织生活"],
+            "preset_wiki_folders": ["制度总则", "办事流程"],
+        },
+    ).json()
+    kb_id = kb["id"]
+    assert kb["readiness"]["ready"] is True
+    assert len(kb["tags"]) == 2
+    wiki_folders = client.get(f"/api/kbs/{kb_id}/wiki/folders").json()
+    assert {wf["name"] for wf in wiki_folders} == {"制度总则", "办事流程"}
+
+    # 4. Batch document operations (move, tag, disable, enable, delete)
+    d1 = client.post(f"/api/kbs/{kb_id}/documents/manual", json={"title": "文档一", "content": "内容一：组织生活会制度。"}).json()
+    d2 = client.post(f"/api/kbs/{kb_id}/documents/manual", json={"title": "文档二", "content": "内容二：民主评议党员。"}).json()
+    tag_id = kb["tags"][0]["id"]
+
+    res_move = client.post(
+        f"/api/kbs/{kb_id}/documents/batch",
+        json={"doc_ids": [d1["id"], d2["id"]], "action": "move", "folder_path": "/归档/2026"},
+    ).json()
+    assert res_move["affected"] == 2
+
+    client.post(f"/api/kbs/{kb_id}/documents/batch", json={"doc_ids": [d1["id"]], "action": "tag", "tag_id": tag_id})
+    client.post(f"/api/kbs/{kb_id}/documents/batch", json={"doc_ids": [d2["id"]], "action": "disable"})
+
+    docs = {d["id"]: d for d in client.get(f"/api/kbs/{kb_id}/documents").json()}
+    assert docs[d1["id"]]["folder_path"] == "/归档/2026"
+    assert docs[d1["id"]]["tag_id"] == tag_id
+    assert docs[d2["id"]]["enable_status"] == "disabled"
+
+    client.post(f"/api/kbs/{kb_id}/documents/batch", json={"doc_ids": [d2["id"]], "action": "delete"})
+    assert len(client.get(f"/api/kbs/{kb_id}/documents").json()) == 1

@@ -47,6 +47,8 @@ const settings = ref<SessionSettings>({
   rerank_model_id: '',
   enable_web_search: true,
   enable_mmr: true,
+  include_wiki: true,
+  include_graph: true,
   embedding_top_k: 20,
   vector_threshold: 0.2,
   keyword_threshold: 0.3,
@@ -353,6 +355,8 @@ function onKeydown(e: KeyboardEvent) {
       <div style="display: flex; flex-direction: column; justify-content: center; gap: 6px;">
         <label><input v-model="settings.enable_rewrite" type="checkbox" /> 多轮问题改写与意图分类</label>
         <label><input v-model="settings.enable_rerank" type="checkbox" :disabled="!rerankModels.length" /> 启用 Rerank 精排</label>
+        <label><input v-model="settings.include_wiki" type="checkbox" /> 联合检索 Wiki 维基</label>
+        <label><input v-model="settings.include_graph" type="checkbox" /> 联合知识图谱 GraphRAG</label>
       </div>
     </div>
 
@@ -442,6 +446,8 @@ function onKeydown(e: KeyboardEvent) {
                   <span class="badge badge-accent">{{ ri + 1 }}</span>
                   <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ rf.knowledge_title }}</span>
                   <span v-if="rf.source === 'web'" class="badge badge-blue">联网</span>
+                  <span v-else-if="rf.chunk_type === 'wiki'" class="badge badge-blue">Wiki</span>
+                  <span v-else-if="rf.match_sources?.includes('graph')" class="badge badge-amber">图谱</span>
                   <span v-else-if="rf.page_no" class="badge">P{{ rf.page_no }}</span>
                 </button>
               </div>

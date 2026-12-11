@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import ipaddress
 import mimetypes
 import socket
@@ -19,6 +20,7 @@ from docx.oxml.text.paragraph import CT_P
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from openpyxl import load_workbook
+from PIL import Image
 from pptx import Presentation
 
 from . import ocr
@@ -30,6 +32,16 @@ class ParsedSegment:
     section_title: str
     text: str
     source_type: str = "text"  # "text" | "ocr"
+
+
+@dataclass
+class ExtractedImage:
+    page_no: int
+    image_bytes: bytes
+    mime_type: str
+    width: int
+    height: int
+    ocr_text: str = ""
 
 
 def _decode_text_bytes(raw: bytes) -> str:
@@ -220,6 +232,126 @@ def _parse_image(
     if not text:
         return [], 1
     return [ParsedSegment(page_no=1, section_title="图片识别内容", text=text, source_type="ocr")], 1
+
+
+def _inspect_image_dims(image_bytes: bytes) -> tuple[int, int]:
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            return int(im.width), int(im.height)
+    except Exception:
+        return 0, 0
+
+
+def _extract_docx_images(path: Path) -> list[ExtractedImage]:
+    out: list[ExtractedImage] = []
+    doc = DocxDocument(str(path))
+    seen: set[bytes] = set()
+    for part in doc.part.related_parts.values():
+        ct = getattr(part, "content_type", "") or ""
+        if not ct.startswith("image/"):
+            continue
+        blob = getattr(part, "blob", b"")
+        if not blob or blob in seen:
+            continue
+        seen.add(blob)
+        w, h = _inspect_image_dims(blob)
+        if w >= 64 and h >= 64:
+            out.append(ExtractedImage(page_no=1, image_bytes=blob, mime_type=ct, width=w, height=h))
+        if len(out) >= 30:
+            break
+    return out
+
+
+def _extract_pptx_images(path: Path) -> list[ExtractedImage]:
+    out: list[ExtractedImage] = []
+    prs = Presentation(str(path))
+    for idx, slide in enumerate(prs.slides, start=1):
+        for shape in slide.shapes:
+            if hasattr(shape, "image"):
+                try:
+                    blob = shape.image.blob
+                    ct = shape.image.content_type or "image/png"
+                except Exception:
+                    continue
+                w, h = _inspect_image_dims(blob)
+                if w >= 64 and h >= 64:
+                    out.append(ExtractedImage(page_no=idx, image_bytes=blob, mime_type=ct, width=w, height=h))
+                if len(out) >= 30:
+                    return out
+    return out
+
+
+def _extract_pdf_images(path: Path) -> list[ExtractedImage]:
+    out: list[ExtractedImage] = []
+    doc = fitz.open(str(path))
+    seen_xrefs: set[int] = set()
+    try:
+        for idx in range(len(doc)):
+            page = doc[idx]
+            for img_info in page.get_images(full=True):
+                xref = int(img_info[0])
+                if xref in seen_xrefs:
+                    continue
+                seen_xrefs.add(xref)
+                try:
+                    info = doc.extract_image(xref)
+                except Exception:
+                    continue
+                blob = info.get("image") or b""
+                ext = (info.get("ext") or "png").lower()
+                w = int(info.get("width") or 0)
+                h = int(info.get("height") or 0)
+                if not blob or w < 64 or h < 64:
+                    continue
+                mime = f"image/{'jpeg' if ext == 'jpg' else ext}"
+                out.append(ExtractedImage(page_no=idx + 1, image_bytes=blob, mime_type=mime, width=w, height=h))
+                if len(out) >= 30:
+                    return out
+    finally:
+        doc.close()
+    return out
+
+
+def parse_file_with_images(
+    path: Path,
+    file_ext: str,
+    ocr_engine: str = "rapidocr",
+    vlm_model_cfg: dict[str, Any] | None = None,
+    progress_cb: Callable[[str, int], None] | None = None,
+) -> tuple[list[ParsedSegment], int, list[ExtractedImage]]:
+    """Parse file into segments AND extract embedded images for multimodal gallery."""
+    ext = file_ext.lower()
+    segments, ocr_pages = parse_file(
+        path,
+        file_ext=ext,
+        ocr_engine=ocr_engine,
+        vlm_model_cfg=vlm_model_cfg,
+        progress_cb=progress_cb,
+    )
+    images: list[ExtractedImage] = []
+    if ext == ".pdf":
+        images = _extract_pdf_images(path)
+    elif ext == ".docx":
+        images = _extract_docx_images(path)
+    elif ext == ".pptx":
+        images = _extract_pptx_images(path)
+    elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        raw = path.read_bytes()
+        w, h = _inspect_image_dims(raw)
+        mime, _ = mimetypes.guess_type(str(path))
+        ocr_txt = "\n".join(s.text for s in segments)
+        images = [ExtractedImage(page_no=1, image_bytes=raw, mime_type=mime or "image/png", width=w, height=h, ocr_text=ocr_txt)]
+
+    # Run OCR on extracted document images if enabled and not yet OCR'd
+    if images and ocr_engine != "disabled":
+        for img in images:
+            if not img.ocr_text:
+                try:
+                    img.ocr_text = ocr.run_ocr(img.image_bytes, ocr_engine=ocr_engine, vlm_model_cfg=vlm_model_cfg, mime_type=img.mime_type).strip()
+                except Exception:
+                    img.ocr_text = ""
+
+    return segments, ocr_pages, images
 
 
 def parse_file(

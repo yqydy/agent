@@ -29,6 +29,8 @@ DEFAULT_CHUNKING: dict = {
 DEFAULT_INDEXING: dict = {
     "vector_enabled": True,
     "keyword_enabled": True,
+    "wiki_enabled": True,
+    "graph_enabled": False,
 }
 
 DEFAULT_OCR: dict = {
@@ -41,6 +43,27 @@ DEFAULT_QUESTION_GEN: dict = {
     "question_count": 3,
 }
 
+DEFAULT_WIKI_CONFIG: dict = {
+    "enabled": True,
+    "auto_compile": False,
+}
+
+DEFAULT_EXTRACT_CONFIG: dict = {
+    "enabled": False,
+    "tags": ["包含", "属于", "适用于", "前置步骤", "依据"],
+    "text": "",
+    "nodes": [],
+    "relations": [],
+}
+
+DEFAULT_AUTO_TAG_CONFIG: dict = {
+    "enabled": False,
+}
+
+DEFAULT_PROFILE_CONFIG: dict = {
+    "enabled": True,
+}
+
 DEFAULT_SESSION_SETTINGS: dict = {
     "max_rounds": 5,
     "enable_rewrite": True,
@@ -48,6 +71,8 @@ DEFAULT_SESSION_SETTINGS: dict = {
     "rerank_model_id": "",
     "enable_web_search": True,
     "enable_mmr": True,
+    "include_wiki": True,
+    "include_graph": True,
     "embedding_top_k": 20,
     "vector_threshold": 0.2,
     "keyword_threshold": 0.3,

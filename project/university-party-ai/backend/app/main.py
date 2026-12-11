@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import config, db
-from .routers import chat, chunks, documents, kbs, models, retrieve, system
+from .routers import chat, chunks, documents, graph, images, kbs, models, retrieve, system, wiki
 from .services import ingest_worker
 
 
@@ -49,6 +49,9 @@ app.include_router(kbs.router)
 app.include_router(documents.router)
 app.include_router(chunks.router)
 app.include_router(retrieve.router)
+app.include_router(wiki.router)
+app.include_router(graph.router)
+app.include_router(images.router)
 app.include_router(chat.router)
 
 if (config.FRONTEND_DIST / "assets").is_dir():

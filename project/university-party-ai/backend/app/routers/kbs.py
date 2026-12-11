@@ -9,21 +9,55 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 
 from .. import config, db
-from ..schemas import KbCreate, KbUpdate, TagCreate
-from ..services import ingest_worker
+from ..schemas import DocFolderCreate, DocFolderRename, KbCreate, KbUpdate, TagCreate
+from ..services import ingest_worker, profile_service
 
 router = APIRouter(prefix="/api/kbs", tags=["knowledge_bases"])
+
+
+def _normalize_folder_path(raw: str) -> str:
+    clean = "/" + "/".join(p.strip() for p in (raw or "").replace("\\", "/").split("/") if p.strip() and p.strip() not in (".", ".."))
+    return clean or "/"
 
 
 def _serialize_kb(conn, row) -> dict:
     d = dict(row)
     kb_id = d["id"]
-    doc_cnt = conn.execute("SELECT COUNT(*) FROM documents WHERE kb_id = ?", (kb_id,)).fetchone()[0]
+    doc_cnt = conn.execute("SELECT COUNT(*) FROM documents WHERE kb_id = ? AND source_type != 'faq'", (kb_id,)).fetchone()[0]
     chunk_cnt = conn.execute(
         "SELECT COUNT(*) FROM chunks WHERE kb_id = ? AND chunk_type != 'generated_question'",
         (kb_id,),
     ).fetchone()[0]
+    wiki_cnt = conn.execute("SELECT COUNT(*) FROM wiki_pages WHERE kb_id = ?", (kb_id,)).fetchone()[0]
+    graph_cnt = conn.execute("SELECT COUNT(*) FROM graph_entities WHERE kb_id = ?", (kb_id,)).fetchone()[0]
+    image_cnt = conn.execute("SELECT COUNT(*) FROM chunk_images WHERE kb_id = ?", (kb_id,)).fetchone()[0]
     tags = [dict(t) for t in conn.execute("SELECT * FROM knowledge_tags WHERE kb_id = ? ORDER BY created_at", (kb_id,)).fetchall()]
+    indexing_cfg = {**config.DEFAULT_INDEXING, **db.json_loads_safe(d["indexing_config_json"], {})}
+
+    # Compute KB readiness & dimension consistency
+    emb_id = d.get("embedding_model_id") or ""
+    emb_row = None
+    if emb_id:
+        emb_row = conn.execute("SELECT id, name, dimension FROM models WHERE id = ? AND type = 'embedding'", (emb_id,)).fetchone()
+    if not emb_row:
+        emb_row = conn.execute("SELECT id, name, dimension FROM models WHERE type = 'embedding' ORDER BY is_default DESC, updated_at DESC LIMIT 1").fetchone()
+
+    missing: list[str] = []
+    if indexing_cfg.get("vector_enabled", True) and not emb_row:
+        missing.append("未配置 Embedding 向量模型")
+    if (indexing_cfg.get("graph_enabled") or db.json_loads_safe(d.get("extract_config_json"), {}).get("enabled")) and not conn.execute("SELECT id FROM models WHERE type = 'chat' LIMIT 1").fetchone():
+        missing.append("开启了图谱抽取但未配置对话模型")
+
+    existing_dims = [
+        r[0]
+        for r in conn.execute(
+            "SELECT DISTINCT embedding_dim FROM chunks WHERE kb_id = ? AND embedding_dim > 0",
+            (kb_id,),
+        ).fetchall()
+    ]
+    cur_dim = int(emb_row["dimension"]) if (emb_row and emb_row["dimension"]) else int(d.get("embedding_dimension") or 0)
+    dim_mismatch = bool(existing_dims and cur_dim and any(ed != cur_dim for ed in existing_dims))
+
     return {
         "id": d["id"],
         "name": d["name"],
@@ -32,14 +66,29 @@ def _serialize_kb(conn, row) -> dict:
         "embedding_model_id": d["embedding_model_id"],
         "chat_model_id": d["chat_model_id"],
         "vlm_model_id": d["vlm_model_id"],
+        "embedding_dimension": cur_dim,
+        "is_initialized": bool(d.get("is_initialized", 1)),
+        "readiness": {
+            "ready": len(missing) == 0,
+            "missing": missing,
+            "dimension_mismatch": dim_mismatch,
+        },
         "chunking_config": db.json_loads_safe(d["chunking_config_json"], config.DEFAULT_CHUNKING),
-        "indexing_config": db.json_loads_safe(d["indexing_config_json"], config.DEFAULT_INDEXING),
+        "indexing_config": indexing_cfg,
         "ocr_config": db.json_loads_safe(d["ocr_config_json"], config.DEFAULT_OCR),
         "question_gen_config": db.json_loads_safe(d["question_gen_config_json"], config.DEFAULT_QUESTION_GEN),
+        "wiki_config": db.json_loads_safe(d.get("wiki_config_json"), config.DEFAULT_WIKI_CONFIG),
+        "extract_config": db.json_loads_safe(d.get("extract_config_json"), config.DEFAULT_EXTRACT_CONFIG),
+        "auto_tag_config": db.json_loads_safe(d.get("auto_tag_config_json"), config.DEFAULT_AUTO_TAG_CONFIG),
+        "profile_config": db.json_loads_safe(d.get("profile_config_json"), config.DEFAULT_PROFILE_CONFIG),
+        "generated_profile": d.get("generated_profile") or "",
         "is_pinned": bool(d["is_pinned"]),
         "pinned_at": d["pinned_at"],
         "document_count": int(doc_cnt),
         "chunk_count": int(chunk_cnt),
+        "wiki_page_count": int(wiki_cnt),
+        "graph_entity_count": int(graph_cnt),
+        "image_count": int(image_cnt),
         "tags": tags,
         "created_at": d["created_at"],
         "updated_at": d["updated_at"],
@@ -60,13 +109,25 @@ def create_kb(payload: KbCreate):
     kb_id = str(uuid.uuid4())
     now = db.utc_now()
     with db.db_session() as conn:
+        emb_dim = 0
+        if payload.embedding_model_id:
+            er = conn.execute("SELECT dimension FROM models WHERE id = ?", (payload.embedding_model_id,)).fetchone()
+            if er:
+                emb_dim = int(er["dimension"] or 0)
+        else:
+            er = conn.execute("SELECT dimension FROM models WHERE type = 'embedding' ORDER BY is_default DESC LIMIT 1").fetchone()
+            if er:
+                emb_dim = int(er["dimension"] or 0)
+
         conn.execute(
             """
             INSERT INTO knowledge_bases (
                 id, name, description, kb_type, embedding_model_id, chat_model_id, vlm_model_id,
+                embedding_dimension, is_initialized,
                 chunking_config_json, indexing_config_json, ocr_config_json, question_gen_config_json,
+                wiki_config_json, extract_config_json, auto_tag_config_json, profile_config_json,
                 is_pinned, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             """,
             (
                 kb_id,
@@ -76,14 +137,34 @@ def create_kb(payload: KbCreate):
                 payload.embedding_model_id,
                 payload.chat_model_id,
                 payload.vlm_model_id,
+                emb_dim,
+                1 if payload.is_initialized else 0,
                 json.dumps(payload.chunking_config.model_dump(), ensure_ascii=False),
                 json.dumps(payload.indexing_config.model_dump(), ensure_ascii=False),
                 json.dumps(payload.ocr_config.model_dump(), ensure_ascii=False),
                 json.dumps(payload.question_gen_config.model_dump(), ensure_ascii=False),
+                json.dumps(payload.wiki_config.model_dump(), ensure_ascii=False),
+                json.dumps(payload.extract_config.model_dump(), ensure_ascii=False),
+                json.dumps(payload.auto_tag_config.model_dump(), ensure_ascii=False),
+                json.dumps(payload.profile_config.model_dump(), ensure_ascii=False),
                 now,
                 now,
             ),
         )
+        for tname in payload.preset_tags:
+            tn = tname.strip()
+            if tn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO knowledge_tags (id, kb_id, name, color, created_at) VALUES (?, ?, ?, '#b42828', ?)",
+                    (str(uuid.uuid4()), kb_id, tn, now),
+                )
+        for idx, wfname in enumerate(payload.preset_wiki_folders):
+            wn = wfname.strip()
+            if wn:
+                conn.execute(
+                    "INSERT INTO wiki_folders (id, kb_id, parent_id, name, sort_order, created_at, updated_at) VALUES (?, ?, '', ?, ?, ?, ?)",
+                    (str(uuid.uuid4()), kb_id, wn, idx, now, now),
+                )
         row = conn.execute("SELECT * FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
         return _serialize_kb(conn, row)
 
@@ -108,7 +189,9 @@ def update_kb(kb_id: str, payload: KbUpdate):
             """
             UPDATE knowledge_bases
             SET name = ?, description = ?, embedding_model_id = ?, chat_model_id = ?, vlm_model_id = ?,
+                is_initialized = ?,
                 chunking_config_json = ?, indexing_config_json = ?, ocr_config_json = ?, question_gen_config_json = ?,
+                wiki_config_json = ?, extract_config_json = ?, auto_tag_config_json = ?, profile_config_json = ?,
                 updated_at = ?
             WHERE id = ?
             """,
@@ -118,6 +201,7 @@ def update_kb(kb_id: str, payload: KbUpdate):
                 payload.embedding_model_id if payload.embedding_model_id is not None else cur["embedding_model_id"],
                 payload.chat_model_id if payload.chat_model_id is not None else cur["chat_model_id"],
                 payload.vlm_model_id if payload.vlm_model_id is not None else cur["vlm_model_id"],
+                (1 if payload.is_initialized else 0) if payload.is_initialized is not None else cur.get("is_initialized", 1),
                 json.dumps(payload.chunking_config.model_dump(), ensure_ascii=False)
                 if payload.chunking_config is not None
                 else cur["chunking_config_json"],
@@ -130,6 +214,18 @@ def update_kb(kb_id: str, payload: KbUpdate):
                 json.dumps(payload.question_gen_config.model_dump(), ensure_ascii=False)
                 if payload.question_gen_config is not None
                 else cur["question_gen_config_json"],
+                json.dumps(payload.wiki_config.model_dump(), ensure_ascii=False)
+                if payload.wiki_config is not None
+                else cur.get("wiki_config_json", "{}"),
+                json.dumps(payload.extract_config.model_dump(), ensure_ascii=False)
+                if payload.extract_config is not None
+                else cur.get("extract_config_json", "{}"),
+                json.dumps(payload.auto_tag_config.model_dump(), ensure_ascii=False)
+                if payload.auto_tag_config is not None
+                else cur.get("auto_tag_config_json", "{}"),
+                json.dumps(payload.profile_config.model_dump(), ensure_ascii=False)
+                if payload.profile_config is not None
+                else cur.get("profile_config_json", "{}"),
                 db.utc_now(),
                 kb_id,
             ),
@@ -161,10 +257,96 @@ def delete_kb(kb_id: str):
         if not row:
             raise HTTPException(status_code=404, detail="知识库不存在。")
         db.delete_kb_fts(conn, kb_id)
+        db.delete_kb_wiki_fts(conn, kb_id)
         conn.execute("DELETE FROM knowledge_bases WHERE id = ?", (kb_id,))
     kb_upload_dir = config.UPLOAD_DIR / kb_id
     if kb_upload_dir.exists():
         shutil.rmtree(kb_upload_dir, ignore_errors=True)
+    kb_img_dir = config.IMAGE_DIR / kb_id
+    if kb_img_dir.exists():
+        shutil.rmtree(kb_img_dir, ignore_errors=True)
+    return {"success": True}
+
+
+@router.post("/{kb_id}/profile/generate")
+async def generate_kb_profile(kb_id: str):
+    try:
+        profile = await profile_service.generate_kb_profile(kb_id)
+        return {"generated_profile": profile}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/{kb_id}/folders")
+def list_doc_folders(kb_id: str):
+    with db.db_session() as conn:
+        if not conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="知识库不存在。")
+        rows = conn.execute("SELECT * FROM doc_folders WHERE kb_id = ? ORDER BY path ASC", (kb_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+@router.post("/{kb_id}/folders")
+def create_doc_folder(kb_id: str, payload: DocFolderCreate):
+    parent = _normalize_folder_path(payload.parent_path)
+    name = payload.name.strip().replace("/", "-")
+    if not name:
+        raise HTTPException(status_code=400, detail="文件夹名称不能为空。")
+    path = f"{parent.rstrip('/')}/{name}" if parent != "/" else f"/{name}"
+    fid = str(uuid.uuid4())
+    now = db.utc_now()
+    with db.db_session() as conn:
+        if not conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="知识库不存在。")
+        exists = conn.execute("SELECT id FROM doc_folders WHERE kb_id = ? AND path = ?", (kb_id, path)).fetchone()
+        if exists:
+            raise HTTPException(status_code=400, detail="同名文件夹已存在。")
+        conn.execute(
+            "INSERT INTO doc_folders (id, kb_id, path, name, parent_path, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (fid, kb_id, path, name, parent, now),
+        )
+        return dict(conn.execute("SELECT * FROM doc_folders WHERE id = ?", (fid,)).fetchone())
+
+
+@router.patch("/folders/{folder_id}")
+def rename_doc_folder(folder_id: str, payload: DocFolderRename):
+    new_name = payload.name.strip().replace("/", "-")
+    if not new_name:
+        raise HTTPException(status_code=400, detail="文件夹名称不能为空。")
+    with db.db_session() as conn:
+        row = conn.execute("SELECT * FROM doc_folders WHERE id = ?", (folder_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="文件夹不存在。")
+        cur = dict(row)
+        old_path = cur["path"]
+        parent = cur["parent_path"]
+        new_path = f"{parent.rstrip('/')}/{new_name}" if parent != "/" else f"/{new_name}"
+        if new_path != old_path:
+            if conn.execute("SELECT id FROM doc_folders WHERE kb_id = ? AND path = ?", (cur["kb_id"], new_path)).fetchone():
+                raise HTTPException(status_code=400, detail="目标路径已存在。")
+            conn.execute("UPDATE doc_folders SET path = ?, name = ? WHERE id = ?", (new_path, new_name, folder_id))
+            # Update child folders & documents recursively
+            children = conn.execute("SELECT id, path, parent_path FROM doc_folders WHERE kb_id = ? AND path LIKE ?", (cur["kb_id"], f"{old_path}/%")).fetchall()
+            for ch in children:
+                cp = new_path + ch["path"][len(old_path):]
+                cpp = new_path + ch["parent_path"][len(old_path):] if ch["parent_path"].startswith(old_path) else ch["parent_path"]
+                conn.execute("UPDATE doc_folders SET path = ?, parent_path = ? WHERE id = ?", (cp, cpp, ch["id"]))
+            docs = conn.execute("SELECT id, folder_path FROM documents WHERE kb_id = ? AND (folder_path = ? OR folder_path LIKE ?)", (cur["kb_id"], old_path, f"{old_path}/%")).fetchall()
+            for d in docs:
+                dp = new_path + d["folder_path"][len(old_path):]
+                conn.execute("UPDATE documents SET folder_path = ? WHERE id = ?", (dp, d["id"]))
+        return dict(conn.execute("SELECT * FROM doc_folders WHERE id = ?", (folder_id,)).fetchone())
+
+
+@router.delete("/folders/{folder_id}")
+def delete_doc_folder(folder_id: str):
+    with db.db_session() as conn:
+        row = conn.execute("SELECT * FROM doc_folders WHERE id = ?", (folder_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="文件夹不存在。")
+        kb_id, path, parent = row["kb_id"], row["path"], row["parent_path"]
+        conn.execute("UPDATE documents SET folder_path = ? WHERE kb_id = ? AND (folder_path = ? OR folder_path LIKE ?)", (parent, kb_id, path, f"{path}/%"))
+        conn.execute("DELETE FROM doc_folders WHERE kb_id = ? AND (id = ? OR path LIKE ?)", (kb_id, folder_id, f"{path}/%"))
     return {"success": True}
 
 

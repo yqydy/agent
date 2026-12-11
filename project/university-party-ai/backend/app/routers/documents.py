@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import shutil
 import uuid
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse, Response
 from openpyxl import load_workbook
 
 from .. import config, db
-from ..schemas import DocumentUpdate, FaqItemCreate, FaqItemUpdate, ManualDocRequest, UrlImportRequest
+from ..schemas import BatchDocActionRequest, DocumentUpdate, FaqItemCreate, FaqItemUpdate, ManualDocRequest, UrlImportRequest
 from ..services import ingest_worker
 
 router = APIRouter(tags=["documents"])
@@ -48,22 +49,58 @@ def _ensure_faq_container_doc(conn, kb_id: str) -> str:
     return doc_id
 
 
+def _normalize_folder(raw: str) -> str:
+    clean = "/" + "/".join(p.strip() for p in (raw or "").replace("\\", "/").split("/") if p.strip() and p.strip() not in (".", ".."))
+    return clean or "/"
+
+
+def _ensure_folder_hierarchy(conn, kb_id: str, folder_path: str) -> None:
+    norm = _normalize_folder(folder_path)
+    if norm == "/":
+        return
+    parts = [p for p in norm.split("/") if p]
+    cur_path = ""
+    parent = "/"
+    now = db.utc_now()
+    for part in parts:
+        cur_path = f"{cur_path}/{part}"
+        if not conn.execute("SELECT id FROM doc_folders WHERE kb_id = ? AND path = ?", (kb_id, cur_path)).fetchone():
+            conn.execute(
+                "INSERT INTO doc_folders (id, kb_id, path, name, parent_path, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (str(uuid.uuid4()), kb_id, cur_path, part, parent, now),
+            )
+        parent = cur_path
+
+
+def _serialize_doc(row) -> dict:
+    d = dict(row)
+    d["tag_ids"] = db.json_loads_safe(d.get("tag_ids_json"), [])
+    if not d["tag_ids"] and d.get("tag_id"):
+        d["tag_ids"] = [d["tag_id"]]
+    d["profile"] = db.json_loads_safe(d.get("profile_json"), {})
+    return d
+
+
 @router.get("/api/kbs/{kb_id}/documents")
-def list_documents(kb_id: str, tag_id: str = "", q: str = ""):
+def list_documents(kb_id: str, tag_id: str = "", folder_path: str = "", q: str = ""):
     with db.db_session() as conn:
         _ensure_kb(conn, kb_id)
         sql = "SELECT * FROM documents WHERE kb_id = ? AND source_type != 'faq'"
         params: list = [kb_id]
         if tag_id:
-            sql += " AND tag_id = ?"
-            params.append(tag_id)
+            sql += " AND (tag_id = ? OR tag_ids_json LIKE ?)"
+            params.extend([tag_id, f'%"{tag_id}"%'])
+        clean_folder = _normalize_folder(folder_path) if folder_path.strip() else ""
+        if clean_folder and clean_folder != "/":
+            sql += " AND (folder_path = ? OR folder_path LIKE ?)"
+            params.extend([clean_folder, f"{clean_folder}/%"])
         if q.strip():
             sql += " AND (title LIKE ? OR filename LIKE ?)"
             like = f"%{q.strip()}%"
             params.extend([like, like])
         sql += " ORDER BY created_at DESC"
         rows = conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        return [_serialize_doc(r) for r in rows]
 
 
 @router.post("/api/kbs/{kb_id}/documents/upload")
@@ -71,15 +108,27 @@ async def upload_documents(
     kb_id: str,
     files: list[UploadFile] = File(...),
     tag_id: str = Form(default=""),
+    folder_path: str = Form(default="/"),
+    relative_paths: str = Form(default=""),
 ):
     with db.db_session() as conn:
         _ensure_kb(conn, kb_id)
 
+    rel_list: list[str] = []
+    if relative_paths.strip():
+        try:
+            parsed = json.loads(relative_paths)
+            if isinstance(parsed, list):
+                rel_list = [str(x) for x in parsed]
+        except Exception:
+            rel_list = []
+
+    base_folder = _normalize_folder(folder_path)
     created_docs: list[dict] = []
     kb_dir = config.UPLOAD_DIR / kb_id
     kb_dir.mkdir(parents=True, exist_ok=True)
 
-    for file in files:
+    for idx, file in enumerate(files):
         orig_name = Path(file.filename or "untitled.txt").name
         ext = Path(orig_name).suffix.lower()
         if ext not in config.SUPPORTED_UPLOAD_EXTENSIONS:
@@ -90,32 +139,54 @@ async def upload_documents(
         if len(raw) > 100 * 1024 * 1024:
             raise HTTPException(status_code=400, detail=f"文件超过 100MB 限制：{orig_name}")
 
+        doc_folder = base_folder
+        if idx < len(rel_list) and rel_list[idx]:
+            rel_parent = str(Path(rel_list[idx]).parent).replace("\\", "/")
+            if rel_parent and rel_parent != ".":
+                doc_folder = _normalize_folder(f"{base_folder.rstrip('/')}/{rel_parent}")
+
         file_hash = hashlib.sha256(raw).hexdigest()
         doc_id = str(uuid.uuid4())
         stored_path = kb_dir / f"{doc_id}{ext}"
         stored_path.write_bytes(raw)
         now = db.utc_now()
+        tag_ids = [tag_id] if tag_id else []
 
         with db.db_session() as conn:
+            _ensure_folder_hierarchy(conn, kb_id, doc_folder)
             dup = conn.execute(
-                "SELECT id, title FROM documents WHERE kb_id = ? AND file_hash = ?",
-                (kb_id, file_hash),
+                "SELECT id, title FROM documents WHERE kb_id = ? AND folder_path = ? AND file_hash = ?",
+                (kb_id, doc_folder, file_hash),
             ).fetchone()
             if dup:
                 stored_path.unlink(missing_ok=True)
-                raise HTTPException(status_code=400, detail=f"知识库中已存在相同内容文件：《{dup['title']}》")
+                raise HTTPException(status_code=400, detail=f"目录 {doc_folder} 中已存在相同内容文件：《{dup['title']}》")
             conn.execute(
                 """
                 INSERT INTO documents (
                     id, kb_id, source_type, title, filename, file_ext, file_size, file_hash,
-                    stored_path, source_url, tag_id, parse_status, progress_stage, enable_status,
-                    created_at, updated_at
-                ) VALUES (?, ?, 'file', ?, ?, ?, ?, ?, ?, '', ?, 'queued', '等待解析', 'enabled', ?, ?)
+                    stored_path, source_url, folder_path, tag_id, tag_ids_json,
+                    parse_status, progress_stage, enable_status, created_at, updated_at
+                ) VALUES (?, ?, 'file', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, 'queued', '等待解析', 'enabled', ?, ?)
                 """,
-                (doc_id, kb_id, Path(orig_name).stem, orig_name, ext, len(raw), file_hash, str(stored_path), tag_id, now, now),
+                (
+                    doc_id,
+                    kb_id,
+                    Path(orig_name).stem,
+                    orig_name,
+                    ext,
+                    len(raw),
+                    file_hash,
+                    str(stored_path),
+                    doc_folder,
+                    tag_id,
+                    json.dumps(tag_ids),
+                    now,
+                    now,
+                ),
             )
             row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-            created_docs.append(dict(row))
+            created_docs.append(_serialize_doc(row))
 
         ingest_worker.enqueue_document(doc_id)
 
@@ -124,8 +195,11 @@ async def upload_documents(
 
 @router.post("/api/kbs/{kb_id}/documents/url")
 def import_url_document(kb_id: str, payload: UrlImportRequest):
+    doc_folder = _normalize_folder(payload.folder_path)
+    tag_ids = [payload.tag_id] if payload.tag_id else []
     with db.db_session() as conn:
         _ensure_kb(conn, kb_id)
+        _ensure_folder_hierarchy(conn, kb_id, doc_folder)
         doc_id = str(uuid.uuid4())
         now = db.utc_now()
         title = payload.title.strip() or payload.url.strip()[:120]
@@ -133,21 +207,24 @@ def import_url_document(kb_id: str, payload: UrlImportRequest):
             """
             INSERT INTO documents (
                 id, kb_id, source_type, title, filename, file_ext, file_size, file_hash,
-                stored_path, source_url, tag_id, parse_status, progress_stage, enable_status,
-                created_at, updated_at
-            ) VALUES (?, ?, 'url', ?, '', '.html', 0, '', '', ?, ?, 'queued', '等待抓取网页', 'enabled', ?, ?)
+                stored_path, source_url, folder_path, tag_id, tag_ids_json,
+                parse_status, progress_stage, enable_status, created_at, updated_at
+            ) VALUES (?, ?, 'url', ?, '', '.html', 0, '', '', ?, ?, ?, ?, 'queued', '等待抓取网页', 'enabled', ?, ?)
             """,
-            (doc_id, kb_id, title, payload.url.strip(), payload.tag_id, now, now),
+            (doc_id, kb_id, title, payload.url.strip(), doc_folder, payload.tag_id, json.dumps(tag_ids), now, now),
         )
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
     ingest_worker.enqueue_document(doc_id)
-    return dict(row)
+    return _serialize_doc(row)
 
 
 @router.post("/api/kbs/{kb_id}/documents/manual")
 def create_manual_document(kb_id: str, payload: ManualDocRequest):
+    doc_folder = _normalize_folder(payload.folder_path)
+    tag_ids = [payload.tag_id] if payload.tag_id else []
     with db.db_session() as conn:
         _ensure_kb(conn, kb_id)
+        _ensure_folder_hierarchy(conn, kb_id, doc_folder)
     doc_id = str(uuid.uuid4())
     kb_dir = config.UPLOAD_DIR / kb_id
     kb_dir.mkdir(parents=True, exist_ok=True)
@@ -162,9 +239,9 @@ def create_manual_document(kb_id: str, payload: ManualDocRequest):
             """
             INSERT INTO documents (
                 id, kb_id, source_type, title, filename, file_ext, file_size, file_hash,
-                stored_path, source_url, tag_id, parse_status, progress_stage, enable_status,
-                created_at, updated_at
-            ) VALUES (?, ?, 'manual', ?, ?, '.md', ?, ?, ?, '', ?, 'queued', '等待索引', 'enabled', ?, ?)
+                stored_path, source_url, folder_path, tag_id, tag_ids_json,
+                parse_status, progress_stage, enable_status, created_at, updated_at
+            ) VALUES (?, ?, 'manual', ?, ?, '.md', ?, ?, ?, '', ?, ?, ?, 'queued', '等待索引', 'enabled', ?, ?)
             """,
             (
                 doc_id,
@@ -174,14 +251,64 @@ def create_manual_document(kb_id: str, payload: ManualDocRequest):
                 len(raw_bytes),
                 file_hash,
                 str(stored_path),
+                doc_folder,
                 payload.tag_id,
+                json.dumps(tag_ids),
                 now,
                 now,
             ),
         )
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
     ingest_worker.enqueue_document(doc_id)
-    return dict(row)
+    return _serialize_doc(row)
+
+
+@router.post("/api/kbs/{kb_id}/documents/batch")
+def batch_document_action(kb_id: str, payload: BatchDocActionRequest):
+    """Execute batch enable/disable/move/tag/delete across selected documents."""
+    with db.db_session() as conn:
+        _ensure_kb(conn, kb_id)
+        ph = ",".join("?" for _ in payload.doc_ids)
+        rows = conn.execute(
+            f"SELECT id, stored_path FROM documents WHERE kb_id = ? AND id IN ({ph})",
+            [kb_id, *payload.doc_ids],
+        ).fetchall()
+        found_ids = [r["id"] for r in rows]
+        if not found_ids:
+            return {"affected": 0}
+        fph = ",".join("?" for _ in found_ids)
+        now = db.utc_now()
+
+        if payload.action in ("enable", "disable"):
+            st = "enabled" if payload.action == "enable" else "disabled"
+            conn.execute(
+                f"UPDATE documents SET enable_status = ?, updated_at = ? WHERE id IN ({fph})",
+                [st, now, *found_ids],
+            )
+        elif payload.action == "move":
+            norm_folder = _normalize_folder(payload.folder_path)
+            _ensure_folder_hierarchy(conn, kb_id, norm_folder)
+            conn.execute(
+                f"UPDATE documents SET folder_path = ?, updated_at = ? WHERE id IN ({fph})",
+                [norm_folder, now, *found_ids],
+            )
+        elif payload.action == "tag":
+            tjson = json.dumps([payload.tag_id] if payload.tag_id else [])
+            conn.execute(
+                f"UPDATE documents SET tag_id = ?, tag_ids_json = ?, updated_at = ? WHERE id IN ({fph})",
+                [payload.tag_id, tjson, now, *found_ids],
+            )
+        elif payload.action == "delete":
+            for did in found_ids:
+                db.delete_doc_fts(conn, did)
+            conn.execute(f"DELETE FROM documents WHERE id IN ({fph})", found_ids)
+            for r in rows:
+                if r["stored_path"]:
+                    Path(r["stored_path"]).unlink(missing_ok=True)
+                doc_img_dir = config.IMAGE_DIR / kb_id / r["id"]
+                if doc_img_dir.exists():
+                    shutil.rmtree(doc_img_dir, ignore_errors=True)
+    return {"affected": len(found_ids)}
 
 
 @router.patch("/api/documents/{doc_id}")
@@ -191,18 +318,27 @@ def update_document(doc_id: str, payload: DocumentUpdate):
         if not row:
             raise HTTPException(status_code=404, detail="文档不存在。")
         cur = dict(row)
+        new_tag_ids = payload.tag_ids if payload.tag_ids is not None else db.json_loads_safe(cur.get("tag_ids_json"), [])
+        new_tag_id = payload.tag_id if payload.tag_id is not None else (new_tag_ids[0] if new_tag_ids else cur["tag_id"])
+        if payload.tag_id is not None and payload.tag_ids is None:
+            new_tag_ids = [payload.tag_id] if payload.tag_id else []
+        new_folder = _normalize_folder(payload.folder_path) if payload.folder_path is not None else cur.get("folder_path", "/")
+        if payload.folder_path is not None:
+            _ensure_folder_hierarchy(conn, cur["kb_id"], new_folder)
         conn.execute(
-            "UPDATE documents SET title = ?, tag_id = ?, enable_status = ?, updated_at = ? WHERE id = ?",
+            "UPDATE documents SET title = ?, tag_id = ?, tag_ids_json = ?, folder_path = ?, enable_status = ?, updated_at = ? WHERE id = ?",
             (
                 payload.title.strip() if payload.title is not None else cur["title"],
-                payload.tag_id if payload.tag_id is not None else cur["tag_id"],
+                new_tag_id,
+                json.dumps(new_tag_ids),
+                new_folder,
                 payload.enable_status if payload.enable_status is not None else cur["enable_status"],
                 db.utc_now(),
                 doc_id,
             ),
         )
         updated = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-        return dict(updated)
+        return _serialize_doc(updated)
 
 
 @router.post("/api/documents/{doc_id}/reparse")
@@ -231,14 +367,17 @@ def download_document(doc_id: str):
 @router.delete("/api/documents/{doc_id}")
 def delete_document(doc_id: str):
     with db.db_session() as conn:
-        row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        row = conn.execute("SELECT kb_id, stored_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="文档不存在。")
-        stored = row["stored_path"]
+        kb_id, stored = row["kb_id"], row["stored_path"]
         db.delete_doc_fts(conn, doc_id)
         conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
     if stored:
         Path(stored).unlink(missing_ok=True)
+    doc_img_dir = config.IMAGE_DIR / kb_id / doc_id
+    if doc_img_dir.exists():
+        shutil.rmtree(doc_img_dir, ignore_errors=True)
     return {"success": True}
 
 

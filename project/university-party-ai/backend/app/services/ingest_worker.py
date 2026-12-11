@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,9 +10,9 @@ from typing import Any
 
 import numpy as np
 
-from .. import db
+from .. import config, db
 from ..parsers import document_parser
-from . import chunker, model_client
+from . import chunker, graph_service, model_client, profile_service
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kb-ingest")
 
@@ -116,6 +117,9 @@ def process_document_sync(doc_id: str) -> None:
         indexing_cfg = db.json_loads_safe(kb_d["indexing_config_json"], {})
         ocr_cfg = db.json_loads_safe(kb_d["ocr_config_json"], {})
         qgen_cfg = db.json_loads_safe(kb_d["question_gen_config_json"], {})
+        extract_cfg = db.json_loads_safe(kb_d.get("extract_config_json"), {})
+        auto_tag_cfg = db.json_loads_safe(kb_d.get("auto_tag_config_json"), {})
+        profile_cfg = db.json_loads_safe(kb_d.get("profile_config_json"), {})
 
         emb_cfg = _get_model_cfg(conn, kb_d.get("embedding_model_id", ""), "embedding")
         chat_cfg = _get_model_cfg(conn, kb_d.get("chat_model_id", ""), "chat")
@@ -125,6 +129,7 @@ def process_document_sync(doc_id: str) -> None:
     kb_id = kb_d["id"]
     vector_enabled = bool(indexing_cfg.get("vector_enabled", True))
     keyword_enabled = bool(indexing_cfg.get("keyword_enabled", True))
+    graph_enabled = bool(indexing_cfg.get("graph_enabled", False)) and bool(extract_cfg.get("enabled", False))
 
     try:
         if vector_enabled and not emb_cfg:
@@ -137,13 +142,14 @@ def process_document_sync(doc_id: str) -> None:
 
         ocr_pages = 0
         segments: list[document_parser.ParsedSegment] = []
+        extracted_images: list[document_parser.ExtractedImage] = []
         source_type = doc_d["source_type"]
 
         if source_type == "file":
             stored = Path(doc_d["stored_path"])
             if not stored.is_file():
                 raise ValueError("原始文件不存在，无法解析。")
-            segments, ocr_pages = document_parser.parse_file(
+            segments, ocr_pages, extracted_images = document_parser.parse_file_with_images(
                 stored,
                 doc_d["file_ext"],
                 ocr_engine=ocr_cfg.get("engine", "rapidocr"),
@@ -179,9 +185,12 @@ def process_document_sync(doc_id: str) -> None:
             raise ValueError("文档分块结果为空。")
 
         summary_text = ""
+        doc_profile: dict[str, Any] = {}
+        full_head = "\n".join(s.text for s in segments)[:4000]
         if chat_cfg:
-            full_head = "\n".join(s.text for s in segments)[:4000]
             summary_text = _generate_summary(chat_cfg, doc_d["title"], full_head)
+            if profile_cfg.get("enabled", True):
+                doc_profile = profile_service.generate_doc_profile_sync(chat_cfg, doc_d["title"], full_head)
 
         # Optional LLM question generation per chunk
         qgen_enabled = bool(qgen_cfg.get("enabled", False))
@@ -245,10 +254,40 @@ def process_document_sync(doc_id: str) -> None:
             _update_doc_status(doc_id, "embedding", f"正在生成向量索引（共 {len(chunk_rows)} 条）", ocr_pages=ocr_pages)
             vectors = model_client.embed_texts_sync(emb_cfg, [row["content"] for row in chunk_rows])
 
+        # Save extracted multimodal images
+        img_dir = config.IMAGE_DIR / kb_id / doc_id
+        if img_dir.exists():
+            shutil.rmtree(img_dir, ignore_errors=True)
+        saved_image_rows: list[tuple] = []
+        if extracted_images:
+            img_dir.mkdir(parents=True, exist_ok=True)
+            for idx, im in enumerate(extracted_images):
+                img_id = str(uuid.uuid4())
+                ext_suffix = ".jpg" if "jpeg" in im.mime_type else (".webp" if "webp" in im.mime_type else ".png")
+                img_path = img_dir / f"{idx:03d}_{img_id[:8]}{ext_suffix}"
+                img_path.write_bytes(im.image_bytes)
+                saved_image_rows.append(
+                    (
+                        img_id,
+                        kb_id,
+                        doc_id,
+                        "",
+                        im.page_no,
+                        str(img_path),
+                        im.mime_type,
+                        im.width,
+                        im.height,
+                        im.ocr_text,
+                        "",
+                        now,
+                    )
+                )
+
         # Persist atomically
         with db.db_session() as conn:
             db.delete_doc_fts(conn, doc_id)
             conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            conn.execute("DELETE FROM chunk_images WHERE doc_id = ?", (doc_id,))
             for i, row in enumerate(chunk_rows):
                 emb_blob = None
                 emb_dim = 0
@@ -289,15 +328,38 @@ def process_document_sync(doc_id: str) -> None:
                 if keyword_enabled and row["tokenized_content"]:
                     db.sync_chunk_fts(conn, row["id"], kb_id, doc_id, row["tokenized_content"])
 
+            for img_row in saved_image_rows:
+                conn.execute(
+                    """
+                    INSERT INTO chunk_images (
+                        id, kb_id, doc_id, chunk_id, page_no, file_path, mime_type,
+                        width, height, ocr_text, caption, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    img_row,
+                )
+
             conn.execute(
                 """
                 UPDATE documents
                 SET parse_status = 'completed', progress_stage = '解析入库完成',
-                    error_message = '', chunk_count = ?, ocr_pages = ?, summary = ?, updated_at = ?
+                    error_message = '', chunk_count = ?, ocr_pages = ?, summary = ?, profile_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (len(items), ocr_pages, summary_text, db.utc_now(), doc_id),
+                (len(items), ocr_pages, summary_text, json.dumps(doc_profile, ensure_ascii=False), db.utc_now(), doc_id),
             )
+
+        # Post-commit optional enrichments: Auto-Tagging & Graph Extraction
+        if auto_tag_cfg.get("enabled", False) and not doc_d.get("tag_id"):
+            profile_service.auto_tag_document_sync(kb_id, doc_id, doc_d["title"], full_head)
+
+        if graph_enabled and chat_cfg:
+            try:
+                _update_doc_status(doc_id, "completed", "正在抽取知识图谱", chunk_count=len(items), ocr_pages=ocr_pages, summary=summary_text)
+                graph_service.extract_graph_for_doc_sync(kb_id, doc_id)
+                _update_doc_status(doc_id, "completed", "解析入库完成", chunk_count=len(items), ocr_pages=ocr_pages, summary=summary_text)
+            except Exception:
+                _update_doc_status(doc_id, "completed", "解析入库完成（图谱抽取跳过）", chunk_count=len(items), ocr_pages=ocr_pages, summary=summary_text)
     except Exception as exc:
         _update_doc_status(doc_id, "failed", "解析失败", str(exc) or "未知错误")
 

@@ -22,6 +22,8 @@ const rerankModelId = ref('');
 const rerankTopK = ref(10);
 const rerankThreshold = ref(0.3);
 const enableMmr = ref(true);
+const includeWiki = ref(true);
+const includeGraph = ref(true);
 
 const running = ref(false);
 const errorMsg = ref('');
@@ -73,6 +75,8 @@ async function runTest() {
         rerank_top_k: rerankTopK.value,
         rerank_threshold: rerankThreshold.value,
         enable_mmr: enableMmr.value,
+        include_wiki: includeWiki.value,
+        include_graph: includeGraph.value,
       }),
     });
     elapsedMs.value = res.elapsed_ms;
@@ -122,6 +126,22 @@ async function runTest() {
           <span style="font-size: 12.5px; font-weight: 600; color: var(--text-secondary);">MMR 多样性去重</span>
           <label class="switch">
             <input v-model="enableMmr" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; padding-top: 6px; border-top: 1px solid var(--border);">
+          <span style="font-size: 12.5px; font-weight: 600; color: var(--text-secondary);">联合检索 Wiki 页面</span>
+          <label class="switch">
+            <input v-model="includeWiki" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; padding-top: 6px; border-top: 1px solid var(--border);">
+          <span style="font-size: 12.5px; font-weight: 600; color: var(--text-secondary);">联合知识图谱 GraphRAG</span>
+          <label class="switch">
+            <input v-model="includeGraph" type="checkbox" />
             <span class="slider"></span>
           </label>
         </div>
@@ -199,11 +219,13 @@ async function runTest() {
               <strong style="font-size: 13.5px;">{{ hit.doc_title }}</strong>
               <span v-if="hit.page_no" class="badge">第 {{ hit.page_no }} 页</span>
               <span v-if="hit.section_title" class="badge">{{ hit.section_title }}</span>
-              <span v-if="hit.matched_question" class="badge badge-blue">关联问题命中</span>
+              <span v-if="hit.matched_question && hit.match_sources.includes('generated_question')" class="badge badge-blue">关联问题命中</span>
+              <span v-if="hit.match_sources.includes('graph')" class="badge badge-amber">图谱增强</span>
+              <span v-if="hit.chunk_type === 'wiki'" class="badge badge-blue">Wiki</span>
               <span v-if="hit.chunk_type === 'faq'" class="badge badge-green">FAQ 命中</span>
             </div>
             <button
-              v-if="hit.chunk_type !== 'faq'"
+              v-if="hit.chunk_type !== 'faq' && hit.chunk_type !== 'wiki'"
               class="btn btn-sm"
               @click="emit('jump-to-chunk', hit.doc_id)"
             >

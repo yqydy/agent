@@ -162,6 +162,8 @@ async def plugin_search(ctx: ChatContext) -> None:
         rerank_top_k=int(ctx.settings.get("rerank_top_k", 10)),
         rerank_threshold=float(ctx.settings.get("rerank_threshold", 0.3)),
         enable_mmr=bool(ctx.settings.get("enable_mmr", True)),
+        include_wiki=bool(ctx.settings.get("include_wiki", True)),
+        include_graph=bool(ctx.settings.get("include_graph", True)),
         expand_neighbors=True,
     )
     ctx.references = [

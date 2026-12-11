@@ -5,13 +5,48 @@ export interface ModelConfig {
   id: string;
   name: string;
   type: ModelType;
+  provider: string;
+  source: 'remote' | 'local';
   base_url: string;
   model_name: string;
   dimension: number;
+  verified_at: string;
   has_key: boolean;
   is_default: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface ProviderPreset {
+  id: string;
+  name: string;
+  source: 'remote' | 'local';
+  base_url: string;
+  requires_key: boolean;
+  models: Record<ModelType, string[]>;
+}
+
+export interface SystemReadiness {
+  has_chat_model: boolean;
+  has_embedding_model: boolean;
+  has_rerank_model: boolean;
+  has_vlm_model: boolean;
+  default_chat_model: { id: string; name: string; model_name: string; dimension: number; verified_at: string } | null;
+  default_embedding_model: { id: string; name: string; model_name: string; dimension: number; verified_at: string } | null;
+  default_rerank_model: { id: string; name: string; model_name: string; verified_at: string } | null;
+  default_vlm_model: { id: string; name: string; model_name: string; verified_at: string } | null;
+  rapidocr_ready: boolean;
+  websearch_online: boolean;
+  kb_count: number;
+  ready_for_kb: boolean;
+  ready_for_chat: boolean;
+}
+
+export interface ChunkPreviewItem {
+  chunk_index: number;
+  section_title: string;
+  content: string;
+  length: number;
 }
 
 export interface TagItem {
@@ -30,6 +65,13 @@ export interface KnowledgeBase {
   embedding_model_id: string;
   chat_model_id: string;
   vlm_model_id: string;
+  embedding_dimension: number;
+  is_initialized: boolean;
+  readiness: {
+    ready: boolean;
+    missing: string[];
+    dimension_mismatch: boolean;
+  };
   chunking_config: {
     chunk_size: number;
     chunk_overlap: number;
@@ -39,6 +81,8 @@ export interface KnowledgeBase {
   indexing_config: {
     vector_enabled: boolean;
     keyword_enabled: boolean;
+    wiki_enabled: boolean;
+    graph_enabled: boolean;
   };
   ocr_config: {
     engine: 'rapidocr' | 'vlm' | 'disabled';
@@ -48,12 +92,42 @@ export interface KnowledgeBase {
     enabled: boolean;
     question_count: number;
   };
+  wiki_config: {
+    enabled: boolean;
+    auto_compile: boolean;
+  };
+  extract_config: {
+    enabled: boolean;
+    tags: string[];
+    text: string;
+    nodes: Record<string, unknown>[];
+    relations: Record<string, unknown>[];
+  };
+  auto_tag_config: {
+    enabled: boolean;
+  };
+  profile_config: {
+    enabled: boolean;
+  };
+  generated_profile: string;
   is_pinned: boolean;
   document_count: number;
   chunk_count: number;
+  wiki_page_count: number;
+  graph_entity_count: number;
+  image_count: number;
   tags: TagItem[];
   created_at: string;
   updated_at: string;
+}
+
+export interface DocFolder {
+  id: string;
+  kb_id: string;
+  path: string;
+  name: string;
+  parent_path: string;
+  created_at: string;
 }
 
 export interface DocumentItem {
@@ -65,7 +139,15 @@ export interface DocumentItem {
   file_ext: string;
   file_size: number;
   source_url: string;
+  folder_path: string;
   tag_id: string;
+  tag_ids: string[];
+  profile: {
+    topic?: string;
+    doc_type?: string;
+    scope?: string;
+    sample_questions?: string[];
+  };
   parse_status: string;
   progress_stage: string;
   error_message: string;
@@ -75,6 +157,107 @@ export interface DocumentItem {
   ocr_pages: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface ChunkImageItem {
+  id: string;
+  kb_id: string;
+  doc_id: string;
+  doc_title: string;
+  filename: string;
+  page_no: number;
+  mime_type: string;
+  width: number;
+  height: number;
+  ocr_text: string;
+  caption: string;
+  url: string;
+  created_at: string;
+}
+
+export interface WikiFolder {
+  id: string;
+  kb_id: string;
+  parent_id: string;
+  name: string;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WikiPageSummary {
+  id: string;
+  kb_id: string;
+  folder_id: string;
+  slug: string;
+  title: string;
+  summary: string;
+  source_doc_ids: string[];
+  out_links: string[];
+  is_pinned: boolean;
+  status: 'published' | 'draft';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WikiPageDetail extends WikiPageSummary {
+  content: string;
+  backlinks: { id: string; slug: string; title: string }[];
+  outlink_targets: { label: string; target: { id: string; slug: string; title: string } | null; broken: boolean }[];
+}
+
+export interface WikiRevision {
+  id: string;
+  page_id: string;
+  version: number;
+  title: string;
+  content: string;
+  source: string;
+  note: string;
+  diff: string;
+  created_at: string;
+}
+
+export interface WikiIssue {
+  id: string;
+  kb_id: string;
+  page_id: string;
+  page_title: string;
+  issue_type: 'broken_link' | 'orphan_page' | 'empty_content' | 'source_outdated';
+  target_slug: string;
+  detail: string;
+  status: 'open' | 'resolved';
+  created_at: string;
+}
+
+export interface GraphNode {
+  id: string;
+  title: string;
+  name?: string;
+  group?: string;
+  entity_type?: string;
+  description?: string;
+  degree: number;
+  slug?: string;
+}
+
+export interface GraphEdge {
+  id?: string;
+  source: string;
+  target: string;
+  label?: string;
+  broken?: boolean;
+}
+
+export interface GraphEntityDetail {
+  id: string;
+  kb_id: string;
+  name: string;
+  entity_type: string;
+  description: string;
+  attributes: Record<string, unknown>;
+  source_chunks: { id: string; doc_id: string; doc_title: string; page_no: number; content: string }[];
+  relations: { id: string; source_entity_id: string; target_entity_id: string; source_name: string; target_name: string; relation_type: string; description: string }[];
 }
 
 export interface ChunkRevision {
@@ -144,6 +327,8 @@ export interface SessionSettings {
   rerank_model_id: string;
   enable_web_search: boolean;
   enable_mmr: boolean;
+  include_wiki: boolean;
+  include_graph: boolean;
   embedding_top_k: number;
   vector_threshold: number;
   keyword_threshold: number;

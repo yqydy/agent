@@ -1,4 +1,4 @@
-"""Hybrid Retriever: Vector + FTS5 BM25 + RRF + Rerank + MMR + Neighbor Expansion."""
+"""Hybrid Retriever: Vector + FTS5 BM25 + Wiki RAG + GraphRAG + RRF + Rerank + MMR."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from .. import db
-from . import model_client
+from . import graph_service, model_client
 
 
 @dataclass
@@ -19,7 +19,7 @@ class RetrievedChunk:
     doc_title: str
     filename: str
     chunk_index: int
-    chunk_type: str  # "text" | "faq" | "generated_question"
+    chunk_type: str  # "text" | "faq" | "generated_question" | "wiki"
     content: str
     answer_content: str = ""
     matched_question: str = ""
@@ -99,6 +99,7 @@ def _build_filter_sql(
     kb_ids: list[str],
     tag_ids: list[str],
     doc_ids: list[str],
+    folder_path: str = "",
 ) -> tuple[str, list[Any]]:
     kb_ph = ",".join("?" for _ in kb_ids)
     clauses = [
@@ -115,6 +116,10 @@ def _build_filter_sql(
         d_ph = ",".join("?" for _ in doc_ids)
         clauses.append(f"c.doc_id IN ({d_ph})")
         params.extend(doc_ids)
+    clean_folder = (folder_path or "").strip().rstrip("/")
+    if clean_folder and clean_folder != "/":
+        clauses.append("(d.folder_path = ? OR d.folder_path LIKE ?)")
+        params.extend([clean_folder, f"{clean_folder}/%"])
     return " AND ".join(clauses), params
 
 
@@ -130,21 +135,36 @@ async def retrieve(
     rerank_top_k: int = 10,
     rerank_threshold: float = 0.3,
     enable_mmr: bool = True,
+    include_wiki: bool = True,
+    include_graph: bool = True,
+    folder_path: str = "",
     tag_ids: list[str] | None = None,
     doc_ids: list[str] | None = None,
     expand_neighbors: bool = False,
 ) -> list[RetrievedChunk]:
-    """Execute hybrid retrieval: Search -> Merge(RRF) -> Rerank -> MMR."""
+    """Execute hybrid retrieval: Search (Chunks + Wiki + GraphRAG) -> Merge(RRF) -> Rerank -> MMR."""
     if not query.strip() or not kb_ids:
         return []
 
     tag_ids = tag_ids or []
     doc_ids = doc_ids or []
-    where_sql, base_params = _build_filter_sql(kb_ids, tag_ids, doc_ids)
+    where_sql, base_params = _build_filter_sql(kb_ids, tag_ids, doc_ids, folder_path=folder_path)
 
     with db.db_session() as conn:
         emb_cfg = _resolve_embedding_model_for_kbs(conn, kb_ids)
         rerank_cfg = _get_model_cfg(conn, rerank_model_id, "rerank") if enable_rerank else None
+        kb_ph = ",".join("?" for _ in kb_ids)
+        kb_rows = conn.execute(
+            f"SELECT id, name, indexing_config_json FROM knowledge_bases WHERE id IN ({kb_ph})",
+            kb_ids,
+        ).fetchall()
+        kb_names = {r["id"]: r["name"] for r in kb_rows}
+        wiki_kb_ids = [
+            r["id"]
+            for r in kb_rows
+            if include_wiki and bool(db.json_loads_safe(r["indexing_config_json"], {}).get("wiki_enabled", True))
+        ]
+
         rows = conn.execute(
             f"""
             SELECT c.id, c.kb_id, kb.name AS kb_name, c.doc_id, d.title AS doc_title,
@@ -159,12 +179,47 @@ async def retrieve(
             base_params,
         ).fetchall()
 
-    if not rows:
+        wiki_rows = []
+        if wiki_kb_ids and not doc_ids and not tag_ids:
+            w_ph = ",".join("?" for _ in wiki_kb_ids)
+            wiki_rows = conn.execute(
+                f"""
+                SELECT id, kb_id, slug, title, content, tokenized_content, embedding, embedding_dim
+                FROM wiki_pages
+                WHERE kb_id IN ({w_ph}) AND status = 'published' AND length(trim(content)) > 0
+                """,
+                wiki_kb_ids,
+            ).fetchall()
+
+    if not rows and not wiki_rows:
         return []
 
     by_id: dict[str, dict[str, Any]] = {}
     for r in rows:
         by_id[r["id"]] = dict(r)
+    for w in wiki_rows:
+        wd = dict(w)
+        wid = f"wiki:{wd['id']}"
+        by_id[wid] = {
+            "id": wid,
+            "raw_wiki_id": wd["id"],
+            "kb_id": wd["kb_id"],
+            "kb_name": kb_names.get(wd["kb_id"], "知识库"),
+            "doc_id": wd["id"],
+            "doc_title": f"Wiki · {wd['title']}",
+            "filename": wd["slug"],
+            "chunk_index": 0,
+            "chunk_type": "wiki",
+            "parent_chunk_id": "",
+            "content": wd["content"][:4000],
+            "tokenized_content": wd["tokenized_content"],
+            "answer_content": "",
+            "page_no": 0,
+            "section_title": "Wiki 维基页面",
+            "source_type": "wiki",
+            "embedding": wd["embedding"],
+            "embedding_dim": wd["embedding_dim"],
+        }
 
     def resolve_canonical(raw_row: dict[str, Any]) -> tuple[dict[str, Any], str]:
         if raw_row["chunk_type"] == "generated_question" and raw_row["parent_chunk_id"]:
@@ -173,7 +228,7 @@ async def retrieve(
                 return parent, raw_row["content"]
         return raw_row, ""
 
-    # 1. Vector route
+    # 1. Vector route (chunks + wiki pages)
     vector_ranks: dict[str, tuple[float, int, str, np.ndarray | None]] = {}
     if mode in ("hybrid", "vector") and emb_cfg:
         q_vecs = await model_client.embed_texts(emb_cfg, [query])
@@ -185,15 +240,21 @@ async def retrieve(
                 mat = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in cand_rows])
                 sims = mat @ q_vec
                 order = np.argsort(-sims)
-                scored_list: list[tuple[str, float, str, np.ndarray]] = []
+                scored_list: list[tuple[str, float, str, np.ndarray | None]] = []
                 for idx in order:
                     score = float(sims[idx])
                     if score < vector_threshold:
                         break
                     r = cand_rows[int(idx)]
                     canon, matched_q = resolve_canonical(r)
-                    scored_list.append((canon["id"], score, matched_q, np.frombuffer(canon["embedding"], dtype=np.float32) if canon["embedding"] else None))
-                # Deduplicate by canonical chunk id keeping highest vector score
+                    scored_list.append(
+                        (
+                            canon["id"],
+                            score,
+                            matched_q,
+                            np.frombuffer(canon["embedding"], dtype=np.float32) if canon["embedding"] else None,
+                        )
+                    )
                 rank = 0
                 for cid, score, matched_q, cvec in scored_list:
                     if cid in vector_ranks:
@@ -203,7 +264,7 @@ async def retrieve(
                     if rank >= embedding_top_k:
                         break
 
-    # 2. Keyword FTS5 route
+    # 2. Keyword FTS5 route (chunks + wiki pages)
     keyword_ranks: dict[str, tuple[float, int, str]] = {}
     if mode in ("hybrid", "keyword"):
         fts_query = db.sanitize_fts5_query(query)
@@ -212,7 +273,7 @@ async def retrieve(
             with db.db_session() as conn:
                 fts_rows = conn.execute(
                     f"""
-                    SELECT f.chunk_id, bm25(chunks_fts) AS raw_bm25
+                    SELECT f.chunk_id AS target_id, bm25(chunks_fts) AS raw_bm25
                     FROM chunks_fts f
                     WHERE chunks_fts MATCH ? AND f.kb_id IN ({kb_ph})
                     ORDER BY raw_bm25 ASC
@@ -220,14 +281,28 @@ async def retrieve(
                     """,
                     [fts_query, *kb_ids, embedding_top_k * 3],
                 ).fetchall()
+                wiki_fts_rows = []
+                if wiki_kb_ids:
+                    w_ph = ",".join("?" for _ in wiki_kb_ids)
+                    wiki_fts_rows = conn.execute(
+                        f"""
+                        SELECT ('wiki:' || f.page_id) AS target_id, bm25(wiki_pages_fts) AS raw_bm25
+                        FROM wiki_pages_fts f
+                        WHERE wiki_pages_fts MATCH ? AND f.kb_id IN ({w_ph})
+                        ORDER BY raw_bm25 ASC
+                        LIMIT ?
+                        """,
+                        [fts_query, *wiki_kb_ids, embedding_top_k],
+                    ).fetchall()
+
+            combined_fts = list(fts_rows) + list(wiki_fts_rows)
+            combined_fts.sort(key=lambda r: float(r["raw_bm25"]))
             query_tokens = set(db.tokenize_for_fts(query).split())
             rank = 0
-            for fr in fts_rows:
-                raw_row = by_id.get(fr["chunk_id"])
+            for fr in combined_fts:
+                raw_row = by_id.get(fr["target_id"])
                 if not raw_row:
                     continue
-                # SQLite FTS5 bm25() is negative for strong matches, but can be positive in 1-2 chunk KBs
-                # where IDF <= 0. Combine normalized BM25 with lexical token coverage.
                 pos_bm25 = max(0.0, -float(fr["raw_bm25"]))
                 bm25_norm = pos_bm25 / (pos_bm25 + 1.5)
                 doc_tokens = set((raw_row.get("tokenized_content") or "").split())
@@ -244,8 +319,15 @@ async def retrieve(
                 if rank >= embedding_top_k:
                     break
 
-    # 3. Merge + RRF Fusion
-    all_ids = set(vector_ranks.keys()) | set(keyword_ranks.keys())
+    # 3. GraphRAG 1-hop entity/relation route
+    graph_hits: dict[str, str] = {}
+    if include_graph:
+        for cid, hint in graph_service.search_graph_chunk_ids(kb_ids, query, limit=10):
+            if cid in by_id:
+                graph_hits[cid] = hint
+
+    # 4. Merge + RRF Fusion
+    all_ids = set(vector_ranks.keys()) | set(keyword_ranks.keys()) | set(graph_hits.keys())
     if not all_ids:
         return []
 
@@ -257,6 +339,8 @@ async def retrieve(
         canon = by_id[cid]
         v_score, v_rank, v_mq, cvec = vector_ranks.get(cid, (0.0, 0, "", None))
         k_score, k_rank, k_mq = keyword_ranks.get(cid, (0.0, 0, ""))
+        g_hint = graph_hits.get(cid, "")
+
         rrf_raw = (1.0 / (rrf_k + v_rank) if v_rank else 0.0) + (1.0 / (rrf_k + k_rank) if k_rank else 0.0)
         rrf_norm = min(1.0, rrf_raw / max_possible_rrf) if max_possible_rrf > 0 else 0.0
         sources: list[str] = []
@@ -264,13 +348,20 @@ async def retrieve(
             sources.append("vector")
         if k_rank:
             sources.append("keyword")
-        matched_q = v_mq or k_mq
-        if matched_q:
+        if g_hint:
+            sources.append("graph")
+        matched_q = v_mq or k_mq or g_hint
+        if v_mq or k_mq:
             sources.append("generated_question")
         if canon["chunk_type"] == "faq":
             sources.append("faq")
+        if canon["chunk_type"] == "wiki":
+            sources.append("wiki")
 
         base_score = rrf_norm if mode == "hybrid" else (v_score if mode == "vector" else k_score)
+        if g_hint:
+            base_score = min(1.0, max(base_score + 0.18, 0.45))
+
         if cvec is None and canon.get("embedding"):
             cvec = np.frombuffer(canon["embedding"], dtype=np.float32)
 
@@ -283,7 +374,7 @@ async def retrieve(
                 doc_title=canon["doc_title"],
                 filename=canon["filename"] or canon["doc_title"],
                 chunk_index=int(canon["chunk_index"]),
-                chunk_type="generated_question" if matched_q else canon["chunk_type"],
+                chunk_type="generated_question" if (v_mq or k_mq) else canon["chunk_type"],
                 content=canon["content"],
                 answer_content=canon["answer_content"] or "",
                 matched_question=matched_q,
@@ -303,7 +394,7 @@ async def retrieve(
     merged.sort(key=lambda x: (x.final_score, x.vector_score, x.keyword_score), reverse=True)
     candidates = merged[: max(embedding_top_k, rerank_top_k * 2)]
 
-    # 4. Rerank + Composite Score
+    # 5. Rerank + Composite Score
     if enable_rerank and rerank_cfg and candidates:
         docs_for_rerank = [
             f"{c.content}\n{c.answer_content}".strip() if c.answer_content else c.content
@@ -330,11 +421,11 @@ async def retrieve(
     else:
         candidates = candidates[:target_limit]
 
-    # 5. Optional neighbor context expansion for chat generation
+    # 6. Optional neighbor context expansion for text chunks
     if expand_neighbors and candidates:
         with db.db_session() as conn:
             for item in candidates:
-                if item.chunk_type == "faq":
+                if item.chunk_type in ("faq", "wiki"):
                     continue
                 neighbors = conn.execute(
                     """
