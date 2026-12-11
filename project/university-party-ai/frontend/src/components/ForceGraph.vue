@@ -19,7 +19,7 @@ interface LayoutNode extends GraphNode {
   color: string;
 }
 
-const PALETTE = ['#b42828', '#2563eb', '#059669', '#d97706', '#7c3aed', '#0891b2', '#db2777'];
+const PALETTE = ['#07c05f', '#2563eb', '#d97706', '#7c3aed', '#0891b2', '#db2777', '#4f46e5'];
 const WIDTH = 820;
 const HEIGHT = props.height || 520;
 

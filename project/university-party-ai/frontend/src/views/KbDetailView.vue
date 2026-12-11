@@ -39,7 +39,7 @@ import FaqPanel from '../components/FaqPanel.vue';
 import WikiPanel from '../components/WikiPanel.vue';
 import GraphPanel from '../components/GraphPanel.vue';
 import ImageGalleryPanel from '../components/ImageGalleryPanel.vue';
-import KbInitWizardModal from '../components/KbInitWizardModal.vue';
+import KbEditorModal from '../components/KbEditorModal.vue';
 
 const props = defineProps<{
   kbId: string;
@@ -55,7 +55,7 @@ const emit = defineEmits<{
 const kb = ref<KnowledgeBase | null>(null);
 const folders = ref<DocFolder[]>([]);
 const documents = ref<DocumentItem[]>([]);
-const activeTab = ref<'docs' | 'wiki' | 'graph' | 'chunks' | 'images' | 'retrieve' | 'settings'>('docs');
+const activeTab = ref<'docs' | 'wiki' | 'graph' | 'chunks' | 'images' | 'retrieve'>('docs');
 const selectedChunkDocId = ref('');
 const selectedFolderPath = ref('/');
 const filterTagId = ref('');
@@ -321,7 +321,7 @@ async function createTag() {
   if (!newTagName.value.trim()) return;
   await api(`/api/kbs/${props.kbId}/tags`, {
     method: 'POST',
-    body: JSON.stringify({ name: newTagName.value.trim(), color: '#b42828' }),
+    body: JSON.stringify({ name: newTagName.value.trim(), color: '#07c05f' }),
   });
   newTagName.value = '';
   await loadKb();
@@ -500,10 +500,10 @@ function statusLabel(d: DocumentItem): string {
           {{ kb.kb_type === 'faq' ? '问答型知识库' : '文档型知识库' }}
         </span>
         <span style="font-size: 12px; color: var(--text-muted); margin-left: auto;">
-          {{ kb.document_count }} 文档 · {{ kb.chunk_count }} 分段 · {{ kb.wiki_page_count }} Wiki · {{ kb.graph_entity_count }} 实体 · {{ kb.image_count }} 图片
+          {{ kb.document_count }} 文档 · {{ kb.chunk_count }} 分段 · {{ kb.wiki_page_count }} Wiki
         </span>
         <button class="btn btn-sm" @click="showInitWizard = true">
-          <SlidersHorizontal :size="13" /> 初始化向导
+          <Settings2 :size="13" /> 知识库设置
         </button>
       </div>
 
@@ -557,13 +557,6 @@ function statusLabel(d: DocumentItem): string {
           @click="activeTab = 'retrieve'"
         >
           <FlaskConical :size="14" /> 检索测试
-        </button>
-        <button
-          class="btn btn-sm"
-          :style="activeTab === 'settings' ? 'border-bottom:2px solid var(--accent);color:var(--accent);border-radius:6px 6px 0 0;font-weight:600;' : 'border-color:transparent;background:transparent;'"
-          @click="activeTab = 'settings'"
-        >
-          <Settings2 :size="14" /> 知识库设置
         </button>
       </div>
     </div>
@@ -829,123 +822,6 @@ function statusLabel(d: DocumentItem): string {
 
       <!-- Tab 6: Retrieve Test -->
       <RetrieveTestPanel v-else-if="activeTab === 'retrieve'" :kb-id="kb.id" :models="models" @jump-to-chunk="jumpToChunks" />
-
-      <!-- Tab 7: Settings & AI Profile -->
-      <div v-else-if="activeTab === 'settings'" style="max-width: 760px; display: grid; gap: 18px;">
-        <!-- AI KB Profile Card -->
-        <div style="border: 1px solid var(--border); border-radius: 12px; padding: 16px; background: #fafafa;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <strong style="font-size: 14px;">AI 知识库智能画像</strong>
-            <button class="btn btn-sm" :disabled="generatingProfile" @click="generateProfile">
-              <Sparkles :size="13" /> {{ generatingProfile ? '生成中…' : '生成 / 刷新画像' }}
-            </button>
-          </div>
-          <p style="margin: 0; font-size: 13px; color: var(--text-secondary); line-height: 1.65;">
-            {{ kb.generated_profile || '尚未生成知识库画像，上传资料或建立 Wiki 后可点击右上角一键提炼知识库概览。' }}
-          </p>
-        </div>
-
-        <form style="display: grid; gap: 16px;" @submit.prevent="saveKbSettings">
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
-            <div>
-              <label class="field-label">知识库名称</label>
-              <input v-model="editName" class="input" required />
-            </div>
-            <div>
-              <label class="field-label">默认 Embedding 模型</label>
-              <select v-model="editEmbId" class="select">
-                <option value="">跟随系统默认</option>
-                <option v-for="m in embeddingModels" :key="m.id" :value="m.id">{{ m.name }}</option>
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label class="field-label">简介说明</label>
-            <textarea v-model="editDesc" rows="2" class="textarea"></textarea>
-          </div>
-
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
-            <div>
-              <label class="field-label">关联对话模型（摘要 / 问题生成 / Wiki / 图谱）</label>
-              <select v-model="editChatId" class="select">
-                <option value="">跟随系统默认</option>
-                <option v-for="m in chatModels" :key="m.id" :value="m.id">{{ m.name }}</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label">OCR 引擎模式</label>
-              <select v-model="editOcrEngine" class="select">
-                <option value="rapidocr">本地离线 RapidOCR（默认）</option>
-                <option value="vlm">视觉大模型 VLM API</option>
-                <option value="disabled">关闭 OCR</option>
-              </select>
-            </div>
-          </div>
-
-          <div v-if="editOcrEngine === 'vlm'">
-            <label class="field-label">指定 VLM 视觉模型</label>
-            <select v-model="editVlmId" class="select">
-              <option value="">跟随默认 VLM 模型</option>
-              <option v-for="m in vlmModels" :key="m.id" :value="m.id">{{ m.name }}</option>
-            </select>
-          </div>
-
-          <div style="border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: #fafafa;">
-            <strong style="font-size: 13px; display: block; margin-bottom: 10px;">分段与四路索引策略</strong>
-            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px;">
-              <div>
-                <label class="field-label">分段长度 (chunk_size)</label>
-                <input v-model.number="editChunkSize" type="number" min="100" max="4096" class="input" />
-              </div>
-              <div>
-                <label class="field-label">重叠字数 (overlap)</label>
-                <input v-model.number="editChunkOverlap" type="number" min="0" max="1024" class="input" />
-              </div>
-              <div>
-                <label class="field-label">切分标记（逗号分隔）</label>
-                <input v-model="editMarkersText" class="input" />
-              </div>
-            </div>
-            <div style="display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; font-size: 12.5px;">
-              <label><input v-model="editKeepSep" type="checkbox" /> 保留分隔符</label>
-              <label><input v-model="editVecEnabled" type="checkbox" /> 向量索引</label>
-              <label><input v-model="editKwEnabled" type="checkbox" /> 全文关键词索引</label>
-              <label><input v-model="editWikiEnabled" type="checkbox" /> 启用 Wiki 维基检索</label>
-              <label><input v-model="editGraphEnabled" type="checkbox" /> 启用 GraphRAG 图谱</label>
-              <label><input v-model="editQGenEnabled" type="checkbox" /> 问题生成增强（{{ editQGenCount }} 条/段）</label>
-              <label><input v-model="editProfileEnabled" type="checkbox" /> 自动生成文档画像</label>
-              <label><input v-model="editAutoTagEnabled" type="checkbox" /> 入库自动匹配标签</label>
-            </div>
-          </div>
-
-          <div style="border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: #fafafa;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-              <strong style="font-size: 13px;">知识图谱自动抽取配置 (extract_config)</strong>
-              <label style="font-size: 12.5px;"><input v-model="editExtractEnabled" type="checkbox" /> 入库时自动抽取图谱</label>
-            </div>
-            <div style="display: grid; gap: 10px;">
-              <div>
-                <label class="field-label">引导关系类型标签（逗号分隔）</label>
-                <input v-model="editExtractTags" class="input" placeholder="包含,属于,适用于,前置步骤,依据" />
-              </div>
-              <div>
-                <label class="field-label">Few-Shot 引导示例文本（可选）</label>
-                <textarea v-model="editExtractText" rows="2" class="textarea" placeholder="粘贴一段典型党建规定示例文本引导抽取风格…"></textarea>
-              </div>
-            </div>
-          </div>
-
-          <div style="display: flex; justify-content: space-between; align-items: center;">
-            <button type="button" class="btn" @click="reindexAll">
-              <RefreshCw :size="14" /> 一键重建全库索引
-            </button>
-            <button type="submit" class="btn btn-primary" :disabled="savingSettings">
-              {{ savingSettings ? '保存中…' : '保存设置' }}
-            </button>
-          </div>
-        </form>
-      </div>
     </div>
 
     <!-- URL Modal -->
@@ -1072,14 +948,15 @@ function statusLabel(d: DocumentItem): string {
       </div>
     </div>
 
-    <!-- Re-run Initialization Wizard Modal -->
-    <KbInitWizardModal
+    <!-- Re-run Settings Modal -->
+    <KbEditorModal
       v-if="showInitWizard && kb"
       :models="models"
       :initial-kb="kb"
       @close="showInitWizard = false"
       @saved="showInitWizard = false; loadKb(); emit('updated')"
       @open-models="(tab) => emit('open-models', tab)"
+      @reindexed="loadDocs(); loadKb()"
     />
   </div>
 </template>

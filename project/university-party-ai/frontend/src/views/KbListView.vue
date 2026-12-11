@@ -1,8 +1,19 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
-import { Plus, Search, Pin, Trash2, BookOpen, MessageCircleQuestion, AlertTriangle } from 'lucide-vue-next';
-import { api, type KnowledgeBase, type KbType, type ModelConfig, type ModelType } from '../api/client';
-import KbInitWizardModal from '../components/KbInitWizardModal.vue';
+import {
+  Plus,
+  Search,
+  Pin,
+  Trash2,
+  BookOpen,
+  MessageCircleQuestion,
+  Folder,
+  FileText,
+  Settings,
+  Database,
+} from 'lucide-vue-next';
+import { api, type KnowledgeBase, type ModelConfig, type ModelType } from '../api/client';
+import KbEditorModal from '../components/KbEditorModal.vue';
 
 const props = defineProps<{
   kbs: KnowledgeBase[];
@@ -16,14 +27,13 @@ const emit = defineEmits<{
 }>();
 
 const searchText = ref('');
-const filterType = ref<'all' | KbType>('all');
 const sortBy = ref<'updated' | 'name'>('updated');
-const showWizard = ref(false);
+const showEditor = ref(false);
+const editingKb = ref<KnowledgeBase | null>(null);
 
 const displayedKbs = computed(() => {
   const q = searchText.value.trim().toLowerCase();
   const list = props.kbs.filter((kb) => {
-    if (filterType.value !== 'all' && kb.kb_type !== filterType.value) return false;
     if (q && !kb.name.toLowerCase().includes(q) && !kb.description.toLowerCase().includes(q)) return false;
     return true;
   });
@@ -34,10 +44,23 @@ const displayedKbs = computed(() => {
   });
 });
 
-function onWizardSaved(created: KnowledgeBase) {
-  showWizard.value = false;
+function openCreate() {
+  editingKb.value = null;
+  showEditor.value = true;
+}
+
+function openSettings(e: Event, kb: KnowledgeBase) {
+  e.stopPropagation();
+  editingKb.value = kb;
+  showEditor.value = true;
+}
+
+function onEditorSaved(saved: KnowledgeBase) {
+  const wasCreate = !editingKb.value;
+  showEditor.value = false;
+  editingKb.value = null;
   emit('refresh');
-  emit('open-kb', created.id);
+  if (wasCreate) emit('open-kb', saved.id);
 }
 
 async function togglePin(e: Event, kb: KnowledgeBase) {
@@ -55,104 +78,133 @@ async function removeKb(e: Event, kb: KnowledgeBase) {
 </script>
 
 <template>
-  <div style="padding: 28px 36px; overflow-y: auto; flex: 1;">
-    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 22px;">
+  <div style="padding: 24px 32px; overflow-y: auto; flex: 1;">
+    <!-- Top Header (1:1 Screenshot 1) -->
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 24px;">
       <div>
-        <h2 style="margin: 0; font-size: 22px; font-weight: 700;">知识库</h2>
-        <p style="margin: 6px 0 0; font-size: 13px; color: var(--text-secondary);">
-          管理和组织您的知识库，支持文档型、问答型、Wiki 维基、知识图谱、多模态 OCR 与检索测试。
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <Database :size="19" style="color: var(--text-main);" />
+          <h2 style="margin: 0; font-size: 20px; font-weight: 700;">知识库</h2>
+        </div>
+        <p style="margin: 4px 0 0; font-size: 12.5px; color: var(--text-muted);">
+          管理和组织您的知识库，支持文档型和问答型知识库
         </p>
       </div>
 
       <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-        <div style="position: relative; width: 220px;">
-          <Search :size="14" style="position: absolute; left: 10px; top: 10px; color: var(--text-muted);" />
-          <input v-model="searchText" class="input" style="padding-left: 30px;" placeholder="搜索知识库…" />
+        <div style="position: relative; width: 196px;">
+          <Search :size="14" style="position: absolute; left: 10px; top: 9px; color: var(--text-muted);" />
+          <input v-model="searchText" class="input" style="padding-left: 30px; height: 33px;" placeholder="搜索..." />
         </div>
-        <select v-model="filterType" class="select" style="width: 120px;">
-          <option value="all">全部类型</option>
-          <option value="document">文档型</option>
-          <option value="faq">问答型</option>
+        <select v-model="sortBy" class="select" style="width: 140px; height: 33px; padding: 4px 10px;">
+          <option value="updated">排序: 最近更新</option>
+          <option value="name">排序: 名称</option>
         </select>
-        <select v-model="sortBy" class="select" style="width: 120px;">
-          <option value="updated">最近更新</option>
-          <option value="name">按名称</option>
-        </select>
-        <button id="createKbBtn" class="btn btn-primary" @click="showWizard = true">
+        <button id="createKbBtn" class="btn btn-primary" style="height: 33px;" @click="openCreate">
           <Plus :size="15" /> 新建知识库
         </button>
       </div>
     </div>
 
+    <!-- Clean Empty State (Screenshot 2) -->
     <div
       v-if="!displayedKbs.length"
-      style="text-align: center; padding: 70px 20px; border: 1px dashed var(--border); border-radius: 14px; color: var(--text-muted);"
+      style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: calc(100vh - 200px); color: var(--text-muted);"
     >
-      <p style="margin: 0 0 14px; font-size: 14px;">暂无知识库，点击右上角「新建知识库」通过初始化向导快速创建。</p>
-      <button class="btn btn-primary" @click="showWizard = true"><Plus :size="15" /> 初始化第一个知识库</button>
+      <div style="width: 48px; height: 48px; border-radius: 50%; background: var(--bg-subtle); display: grid; place-items: center; margin-bottom: 12px;">
+        <Database :size="22" style="color: #9ca3af;" />
+      </div>
+      <div style="font-size: 14px; font-weight: 600; color: var(--text-secondary); margin-bottom: 14px;">暂无知识库</div>
+      <button class="btn btn-primary btn-sm" @click="openCreate"><Plus :size="14" /> 新建知识库</button>
     </div>
 
-    <div v-else style="display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 16px;">
+    <!-- Clean Card Grid (Screenshot 1) -->
+    <div v-else style="display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px;">
       <div
         v-for="kb in displayedKbs"
         :key="kb.id"
-        style="border: 1px solid var(--border); border-radius: 12px; padding: 18px; background: #fff; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; display: flex; flex-direction: column; justify-content: space-between; min-height: 156px;"
         class="kb-card"
         @click="emit('open-kb', kb.id)"
       >
         <div>
-          <div style="display: flex; justify-content: space-between; align-items: start; gap: 8px; margin-bottom: 10px;">
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-              <span class="badge" :class="kb.kb_type === 'faq' ? 'badge-blue' : 'badge-accent'">
-                <MessageCircleQuestion v-if="kb.kb_type === 'faq'" :size="12" />
-                <BookOpen v-else :size="12" />
-                {{ kb.kb_type === 'faq' ? '问答型' : '文档型' }}
-              </span>
-              <span v-if="kb.is_pinned" class="badge badge-amber">已置顶</span>
-              <span v-if="!kb.readiness?.ready" class="badge badge-amber" :title="kb.readiness?.missing?.join('；')">
-                <AlertTriangle :size="11" /> 待配置模型
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
+            <div style="display: flex; align-items: center; gap: 7px; min-width: 0;">
+              <Folder v-if="kb.kb_type === 'document'" :size="15" style="color: var(--text-secondary); flex-shrink: 0;" />
+              <MessageCircleQuestion v-else :size="15" style="color: var(--text-secondary); flex-shrink: 0;" />
+              <span style="font-size: 14.5px; font-weight: 600; color: var(--text-main); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                {{ kb.name }}
               </span>
             </div>
-            <div style="display: flex; gap: 4px;">
+            <div class="kb-card-actions">
               <button class="mini-icon-btn" :title="kb.is_pinned ? '取消置顶' : '置顶'" @click="togglePin($event, kb)">
-                <Pin :size="14" :style="kb.is_pinned ? 'color: var(--accent)' : ''" />
+                <Pin :size="13" :style="kb.is_pinned ? 'color: var(--accent)' : ''" />
               </button>
-              <button class="mini-icon-btn" title="删除知识库" @click="removeKb($event, kb)">
-                <Trash2 :size="14" />
+              <button class="mini-icon-btn" title="知识库设置" @click="openSettings($event, kb)">
+                <Settings :size="13" />
+              </button>
+              <button class="mini-icon-btn" title="删除" @click="removeKb($event, kb)">
+                <Trash2 :size="13" />
               </button>
             </div>
           </div>
 
-          <h3 style="margin: 0 0 6px; font-size: 16px; font-weight: 600;">{{ kb.name }}</h3>
-          <p style="margin: 0; font-size: 12.5px; color: var(--text-secondary); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;">
-            {{ kb.description || '暂无简介' }}
+          <p style="margin: 0; font-size: 12px; color: var(--text-muted); line-height: 1.55; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 37px;">
+            {{ kb.description || '暂无描述' }}
           </p>
         </div>
 
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--border-soft); font-size: 12px; color: var(--text-muted);">
-          <span>
-            {{ kb.kb_type === 'faq' ? `${kb.chunk_count} 问答` : `${kb.document_count} 文档 · ${kb.chunk_count} 分段` }}
-            <template v-if="kb.wiki_page_count"> · {{ kb.wiki_page_count }} Wiki</template>
-            <template v-if="kb.graph_entity_count"> · {{ kb.graph_entity_count }} 图谱</template>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 14px; font-size: 12px; color: var(--text-muted);">
+          <span style="display: inline-flex; align-items: center; gap: 5px;">
+            <FileText :size="13" />
+            {{ kb.kb_type === 'faq' ? `${kb.chunk_count} 条问答` : `${kb.document_count} 个文档` }}
           </span>
-          <span>{{ new Date(kb.updated_at).toLocaleDateString() }}</span>
+          <span style="display: inline-flex; align-items: center; gap: 6px;">
+            <span v-if="kb.indexing_config?.wiki_enabled" title="已启用 Wiki"><BookOpen :size="13" /></span>
+            <span v-if="!kb.readiness?.ready" style="color: #d97706; font-size: 11px;">待配模型</span>
+          </span>
         </div>
       </div>
     </div>
 
-    <KbInitWizardModal
-      v-if="showWizard"
+    <KbEditorModal
+      v-if="showEditor"
       :models="models"
-      @close="showWizard = false"
-      @saved="onWizardSaved"
+      :initial-kb="editingKb"
+      @close="showEditor = false; editingKb = null"
+      @saved="onEditorSaved"
       @open-models="(tab) => emit('open-models', tab)"
+      @reindexed="emit('refresh')"
     />
   </div>
 </template>
 
 <style scoped>
+.kb-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  background: #fff;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 126px;
+}
+
 .kb-card:hover {
-  border-color: var(--accent-border) !important;
-  box-shadow: 0 6px 20px rgba(180, 40, 40, 0.06);
+  border-color: var(--accent-border);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+}
+
+.kb-card-actions {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.kb-card:hover .kb-card-actions {
+  opacity: 1;
 }
 </style>

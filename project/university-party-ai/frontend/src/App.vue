@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue';
-import { CheckCircle2, AlertCircle, Settings, X } from 'lucide-vue-next';
 import Sidebar from './components/Sidebar.vue';
 import ModelSettingsModal from './components/ModelSettingsModal.vue';
 import ChatView from './views/ChatView.vue';
@@ -22,24 +21,14 @@ const sessions = ref<ChatSession[]>([]);
 const kbs = ref<KnowledgeBase[]>([]);
 const models = ref<ModelConfig[]>([]);
 const readiness = ref<SystemReadiness | null>(null);
-const dismissGuide = ref(false);
 const showModelModal = ref(false);
-const modelModalTab = ref<ModelType>('chat');
-const backendOnline = ref(false);
-const websearchOnline = ref(false);
+const modelModalTab = ref<ModelType | 'system'>('chat');
 
 async function loadHealthAndReadiness() {
   try {
-    const [h, r] = await Promise.all([
-      api<{ status: string; websearch_online: boolean }>('/api/health'),
-      api<SystemReadiness>('/api/system/readiness'),
-    ]);
-    backendOnline.value = h.status === 'ok';
-    websearchOnline.value = Boolean(h.websearch_online);
-    readiness.value = r;
+    readiness.value = await api<SystemReadiness>('/api/system/readiness');
   } catch {
-    backendOnline.value = false;
-    websearchOnline.value = false;
+    readiness.value = null;
   }
 }
 
@@ -56,7 +45,7 @@ async function loadSessions() {
   sessions.value = await api<ChatSession[]>('/api/sessions');
 }
 
-function openModels(tab?: ModelType) {
+function openModels(tab?: ModelType | 'system') {
   modelModalTab.value = tab || (readiness.value && !readiness.value.has_chat_model ? 'chat' : !readiness.value?.has_embedding_model ? 'embedding' : 'chat');
   showModelModal.value = true;
 }
@@ -123,8 +112,7 @@ onMounted(async () => {
       :active-tab="activeTab"
       :sessions="sessions"
       :active-session-id="activeSession?.id || ''"
-      :websearch-online="websearchOnline"
-      :backend-online="backendOnline"
+      :readiness="readiness"
       :busy="false"
       @select-tab="(tab) => { activeTab = tab; if (tab === 'kb') activeKbId = ''; }"
       @new-chat="handleNewChat"
@@ -136,39 +124,6 @@ onMounted(async () => {
     />
 
     <main class="workspace-main">
-      <!-- Pre-use Onboarding Readiness Banner -->
-      <div
-        v-if="readiness && (!readiness.ready_for_chat || !readiness.ready_for_kb) && !dismissGuide"
-        style="padding: 10px 24px; background: #fffbeb; border-bottom: 1px solid #fde68a; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: #92400e;"
-      >
-        <strong>使用前初始化准备：</strong>
-        <span style="display: inline-flex; align-items: center; gap: 4px;">
-          <CheckCircle2 v-if="readiness.has_chat_model" :size="14" style="color: var(--green);" />
-          <AlertCircle v-else :size="14" style="color: #d97706;" />
-          对话模型 {{ readiness.has_chat_model ? '已就绪' : '待配置' }}
-        </span>
-        <span style="display: inline-flex; align-items: center; gap: 4px;">
-          <CheckCircle2 v-if="readiness.has_embedding_model" :size="14" style="color: var(--green);" />
-          <AlertCircle v-else :size="14" style="color: #d97706;" />
-          向量模型 (Embedding) {{ readiness.has_embedding_model ? '已就绪' : '待配置' }}
-        </span>
-        <span style="display: inline-flex; align-items: center; gap: 4px;">
-          <CheckCircle2 :size="14" style="color: var(--green);" />
-          离线 RapidOCR 已内置
-        </span>
-        <span style="display: inline-flex; align-items: center; gap: 4px;">
-          <CheckCircle2 v-if="readiness.websearch_online" :size="14" style="color: var(--green);" />
-          <AlertCircle v-else :size="14" style="color: #94a3b8;" />
-          联网搜索 {{ readiness.websearch_online ? '在线' : '未启动' }}
-        </span>
-        <div style="margin-left: auto; display: flex; align-items: center; gap: 8px;">
-          <button class="btn btn-primary btn-sm" @click="openModels()">
-            <Settings :size="13" /> 立即配置模型
-          </button>
-          <button class="mini-icon-btn" title="暂不提示" @click="dismissGuide = true"><X :size="14" /></button>
-        </div>
-      </div>
-
       <ChatView
         v-if="activeTab === 'chat'"
         :kbs="kbs"
@@ -198,6 +153,7 @@ onMounted(async () => {
     <ModelSettingsModal
       v-if="showModelModal"
       :models="models"
+      :readiness="readiness"
       :initial-tab="modelModalTab"
       @close="showModelModal = false"
       @updated="loadModels(); loadKbs()"

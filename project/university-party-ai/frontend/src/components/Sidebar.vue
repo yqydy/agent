@@ -12,14 +12,13 @@ import {
   Check,
   X,
 } from 'lucide-vue-next';
-import type { ChatSession } from '../api/client';
+import type { ChatSession, SystemReadiness } from '../api/client';
 
-const props = defineProps<{
+defineProps<{
   activeTab: 'chat' | 'kb';
   sessions: ChatSession[];
   activeSessionId: string;
-  websearchOnline: boolean;
-  backendOnline: boolean;
+  readiness: SystemReadiness | null;
   busy: boolean;
 }>();
 
@@ -54,11 +53,11 @@ function saveEdit(id: string) {
     <div class="brand-bar">
       <div class="brand-left" v-show="!collapsed">
         <span class="brand-badge">党</span>
-        <span class="brand-title">高校党建知识库</span>
+        <span class="brand-title">高校党建<span class="brand-sub">AI</span></span>
       </div>
       <button class="icon-btn" :title="collapsed ? '展开侧栏' : '收起侧栏'" @click="collapsed = !collapsed">
-        <PanelLeftOpen v-if="collapsed" :size="17" />
-        <PanelLeftClose v-else :size="17" />
+        <PanelLeftOpen v-if="collapsed" :size="16" />
+        <PanelLeftClose v-else :size="16" />
       </button>
     </div>
 
@@ -69,7 +68,7 @@ function saveEdit(id: string) {
         :disabled="busy"
         @click="emit('new-chat')"
       >
-        <MessageSquarePlus :size="18" />
+        <MessageSquarePlus :size="17" />
         <span v-show="!collapsed">新对话</span>
       </button>
       <button
@@ -77,17 +76,17 @@ function saveEdit(id: string) {
         :class="['nav-item', { active: activeTab === 'kb' }]"
         @click="emit('select-tab', 'kb')"
       >
-        <Database :size="18" />
+        <Database :size="17" />
         <span v-show="!collapsed">知识库</span>
       </button>
     </nav>
 
     <template v-if="!collapsed">
-      <div class="sidebar-section-label">最近对话</div>
+      <div class="sidebar-section-label">最近</div>
       <div class="session-scroll">
         <div
           v-if="!sessions.length"
-          style="padding: 12px 10px; font-size: 12px; color: var(--text-muted);"
+          style="padding: 8px 10px; font-size: 12px; color: var(--text-muted);"
         >
           暂无历史对话
         </div>
@@ -134,16 +133,23 @@ function saveEdit(id: string) {
     </template>
 
     <div class="sidebar-footer">
-      <button id="openModelSettings" class="nav-item" @click="emit('open-models')">
-        <Settings :size="17" />
-        <span v-show="!collapsed">模型设置</span>
-      </button>
-      <div v-if="!collapsed" class="status-pills">
-        <span><i :class="['status-dot', { online: backendOnline }]"></i>本机服务</span>
-        <span title="open-websearch (127.0.0.1:8317)">
-          <i :class="['status-dot', { online: websearchOnline }]"></i>联网搜索
-        </span>
+      <div v-if="!collapsed" class="workspace-pill" style="cursor: pointer;" @click="emit('open-models')">
+        <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+          <span class="workspace-avatar">党</span>
+          <div style="min-width: 0;">
+            <div style="font-size: 12.5px; font-weight: 600; color: var(--text-main);">本机工作空间</div>
+            <div style="font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+              {{ readiness?.ready_for_kb && readiness?.ready_for_chat ? '模型已就绪' : '点击配置模型' }}
+            </div>
+          </div>
+        </div>
+        <button id="openModelSettings" class="icon-btn" title="模型与系统设置" @click.stop="emit('open-models')">
+          <Settings :size="15" />
+        </button>
       </div>
+      <button v-else id="openModelSettings" class="nav-item" title="模型与系统设置" @click="emit('open-models')">
+        <Settings :size="17" />
+      </button>
     </div>
   </aside>
 </template>
