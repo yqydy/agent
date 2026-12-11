@@ -10,3 +10,7 @@ __pycache__/
 .env.lite
 agent-account.json
 agent-model.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+model-config.json

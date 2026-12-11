@@ -1,7 +1,13 @@
-# 高校党建知识问答 Agent
+# 高校党建知识库与问答系统
 
-这是一个面向 Windows 单机使用的知识问答项目。前端使用 Vue 3 和 TypeScript，Agent 后端使用 Python 和 SQLite，WeKnora Lite 负责资料管理、解析和检索。
+这是一个面向 Windows 单机使用的全自研高校党建知识库与问答项目（已彻底移除 WeKnora 依赖，1:1 复刻核心知识库与 RAG 问答链路）。前端采用 Vue 3 + TypeScript，后端采用 Python 3.12 + FastAPI，存储采用 SQLite（WAL + FTS5 中文全文检索 + NumPy 向量检索），内置双模 OCR（离线 RapidOCR + 可选 VLM）并保留 `open-websearch` 联网搜索兜底。
 
-**克隆仓库后还不能直接启动。** 仓库不包含 WeKnora Windows 运行包、文档解析服务的 Python 环境、前端构建产物、知识库数据或模型密钥。首次使用需准备工具链、构建 WeKnora 和前端，并安装解析服务；然后自行配置对话和 Embedding 模型、创建知识库并上传资料。具体操作见[项目运行说明](project/university-party-ai/README.md)。
+## 首次初始化与运行
 
-真实凭据应只在本机界面填写，不要提交到 Git。会话历史位于项目内 `project/university-party-ai/data/`，知识库和本机配置位于 `%LOCALAPPDATA%\UniversityPartyAI`；两者不会随仓库克隆。
+需本机安装 Python 3.12 和 Node.js 22+：
+
+1. 运行 `project/university-party-ai/scripts/Setup-Env.ps1` 初始化后端虚拟环境并构建前端；
+2. 双击 `project/university-party-ai/Start-App.cmd` 启动，在浏览器打开 `http://127.0.0.1:8090/`；
+3. 在界面左下角「模型设置」中配置对话模型（LLM）、向量模型（Embedding）及可选的 Rerank / VLM 模型。
+
+详细说明见 [项目运行说明](project/university-party-ai/README.md)。

@@ -1,32 +1,149 @@
 <script setup lang="ts">
-import { ref, onMounted, nextTick } from 'vue';
-type Source = { knowledge_title?: string; knowledge_filename?: string; url?: string; source?: string };
-type Message = { role: string; content: string; references?: Source[]; truncated?: boolean; status?: string };
-type Session = { id: string; kb: string; title: string; messages?: Message[] };
-type Library = { id: string; name: string };
-const libraries=ref<Library[]>([]), sessions=ref<Session[]>([]), messages=ref<Message[]>([]), kb=ref(''), session=ref(''), question=ref(''), status=ref(''), busy=ref(false), connected=ref(false);
-const showModel=ref(false), modelBase=ref(''), modelName=ref(''), modelKey=ref(''), modelStatus=ref('');
-const messageList=ref<HTMLElement|null>(null);
-async function api(path:string, options:RequestInit={}) { const response=await fetch(path,{...options,headers:{'Content-Type':'application/json'}}); const data=await response.json(); if(!response.ok) throw new Error(data.error||'请求失败'); return data; }
-function scrollBottom(){nextTick(()=>{if(messageList.value)messageList.value.scrollTop=messageList.value.scrollHeight})}
-function groups(refs:Source[] = []) { return refs.map((x,i)=>({name:x.knowledge_title||x.knowledge_filename||'知识库资料',ids:String(i+1),url:x.url,web:x.source==='web'})); }
-function lines(text:string) { return text.split('\n').map(line=>{const heading=/^#{1,4}\s+(.+)$/.exec(line);const bullet=/^\s*[-*]\s+(.+)$/.exec(line);return {kind:heading?'heading':bullet?'bullet':line?'plain':'space',parts:(heading?.[1]||bullet?.[1]||line).split(/(\*\*[^*\n]+\*\*)/g).filter(Boolean).map(x=>({text:x.startsWith('**')&&x.endsWith('**')?x.slice(2,-2):x,bold:x.startsWith('**')&&x.endsWith('**')}))};}); }
-async function refreshLibraries(){const data=await api('/api/v1/knowledge-bases');libraries.value=data.data||[];if(!libraries.value.some(x=>x.id===kb.value))kb.value=libraries.value[0]?.id||'';if(!libraries.value.length)status.value='尚无知识库，请点击“管理知识库”创建并上传资料。';}
-async function refreshSessions(){sessions.value=await api('/agent/sessions')}
-function newChat(){if(busy.value)return;session.value='';messages.value=[];localStorage.removeItem('party-agent-current-session');status.value='';}
-async function openSession(id:string){if(busy.value)return;try{const data=await api('/agent/sessions/'+id);session.value=data.id;messages.value=data.messages;localStorage.setItem('party-agent-current-session',id);if(libraries.value.some(x=>x.id===data.kb)){kb.value=data.kb;status.value=''}else{kb.value='';status.value='该会话的知识库已不可用，仍可查看历史记录。'}scrollBottom()}catch(e){status.value=(e as Error).message}}
-async function removeSession(item:Session){if(busy.value||!confirm(`确定删除会话“${item.title}”？`))return;try{await api('/agent/sessions/'+item.id,{method:'DELETE'});if(session.value===item.id)newChat();await refreshSessions()}catch(e){status.value=(e as Error).message}}
-async function changeLibrary(){if(session.value)newChat()}
-async function submit(){const q=question.value.trim();if(!q||!kb.value||busy.value)return;busy.value=true;status.value='';question.value='';messages.value.push({role:'user',content:q});messages.value.push({role:'assistant',content:'正在查找资料…'});scrollBottom();try{if(!session.value){const data=await api('/agent/sessions',{method:'POST',body:JSON.stringify({knowledgeBaseId:kb.value})});session.value=data.id;localStorage.setItem('party-agent-current-session',data.id);await refreshSessions()}const result=await api('/agent/chat',{method:'POST',body:JSON.stringify({query:q,knowledgeBaseId:kb.value,sessionId:session.value})});messages.value[messages.value.length-1]={role:'assistant',content:result.answer,references:result.references,truncated:result.truncated};if(result.truncated)status.value='模型回答达到输出上限，内容可能不完整。'}catch(e){const error=(e as Error).message;messages.value[messages.value.length-1]={role:'assistant',content:error,status:'failed'};status.value=error}finally{busy.value=false;try{await refreshSessions()}catch(e){status.value=(e as Error).message}scrollBottom()}}
-function onKey(e:KeyboardEvent){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();submit()}}
-async function openModel(){try{const m=await api('/agent/model');modelBase.value=m.baseUrl||'';modelName.value=m.model||'';modelKey.value='';modelStatus.value='';showModel.value=true}catch(e){status.value=(e as Error).message}}
-async function saveModel(){try{await api('/agent/model',{method:'POST',body:JSON.stringify({baseUrl:modelBase.value,model:modelName.value,apiKey:modelKey.value})});modelKey.value='';showModel.value=false;status.value='Agent 模型设置已保存。'}catch(e){modelStatus.value=(e as Error).message}}
-onMounted(async()=>{try{await api('/agent-session',{method:'POST'});await refreshLibraries();await refreshSessions();connected.value=true;const id=localStorage.getItem('party-agent-current-session');if(id&&sessions.value.some(x=>x.id===id))await openSession(id)}catch(e){status.value=(e as Error).message}});
+import { ref, onMounted } from 'vue';
+import Sidebar from './components/Sidebar.vue';
+import ModelSettingsModal from './components/ModelSettingsModal.vue';
+import ChatView from './views/ChatView.vue';
+import KbListView from './views/KbListView.vue';
+import KbDetailView from './views/KbDetailView.vue';
+import { api, type ChatSession, type KnowledgeBase, type ModelConfig } from './api/client';
+
+const activeTab = ref<'chat' | 'kb'>('chat');
+const activeKbId = ref('');
+const activeSession = ref<ChatSession | null>(null);
+const sessions = ref<ChatSession[]>([]);
+const kbs = ref<KnowledgeBase[]>([]);
+const models = ref<ModelConfig[]>([]);
+const showModelModal = ref(false);
+const backendOnline = ref(false);
+const websearchOnline = ref(false);
+
+async function loadHealth() {
+  try {
+    const h = await api<{ status: string; websearch_online: boolean }>('/api/health');
+    backendOnline.value = h.status === 'ok';
+    websearchOnline.value = Boolean(h.websearch_online);
+  } catch {
+    backendOnline.value = false;
+    websearchOnline.value = false;
+  }
+}
+
+async function loadModels() {
+  models.value = await api<ModelConfig[]>('/api/models');
+}
+
+async function loadKbs() {
+  kbs.value = await api<KnowledgeBase[]>('/api/kbs');
+}
+
+async function loadSessions() {
+  sessions.value = await api<ChatSession[]>('/api/sessions');
+}
+
+function handleNewChat() {
+  activeTab.value = 'chat';
+  activeSession.value = null;
+  localStorage.removeItem('party-ai-active-session');
+}
+
+async function handleOpenSession(id: string) {
+  const detail = await api<ChatSession>(`/api/sessions/${id}`);
+  activeSession.value = detail;
+  activeTab.value = 'chat';
+  localStorage.setItem('party-ai-active-session', id);
+}
+
+async function handlePinSession(item: ChatSession) {
+  await api(`/api/sessions/${item.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ is_pinned: !item.is_pinned }),
+  });
+  await loadSessions();
+}
+
+async function handleRenameSession(id: string, title: string) {
+  await api(`/api/sessions/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ title }),
+  });
+  await loadSessions();
+  if (activeSession.value?.id === id) {
+    activeSession.value = { ...activeSession.value, title };
+  }
+}
+
+async function handleDeleteSession(item: ChatSession) {
+  if (!confirm(`确定删除对话“${item.title}”？`)) return;
+  await api(`/api/sessions/${item.id}`, { method: 'DELETE' });
+  if (activeSession.value?.id === item.id) {
+    handleNewChat();
+  }
+  await loadSessions();
+}
+
+async function handleSessionCreated(s: ChatSession) {
+  activeSession.value = s;
+  localStorage.setItem('party-ai-active-session', s.id);
+  await loadSessions();
+}
+
+onMounted(async () => {
+  await Promise.all([loadHealth(), loadModels(), loadKbs(), loadSessions()]);
+  const saved = localStorage.getItem('party-ai-active-session');
+  if (saved && sessions.value.some((s) => s.id === saved)) {
+    await handleOpenSession(saved);
+  }
+});
 </script>
+
 <template>
-<div class="layout"><aside><div class="brand"><span class="brand-icon">知</span><div><strong>高校党建</strong><small>知识问答助手</small></div></div><button id="newChat" class="new-chat" :disabled="busy" @click="newChat">＋ 新建会话</button><div class="side-label">历史会话</div><nav id="sessionList" class="session-list" aria-label="历史会话"><p v-if="!sessions.length" class="session-empty">暂无历史会话</p><div v-for="item in sessions" :key="item.id" :class="['session-row',{active:item.id===session}]"><button class="session-open" :title="item.title" :disabled="busy" @click="openSession(item.id)">{{item.title}}</button><button class="session-delete" :disabled="busy" :aria-label="`删除会话 ${item.title}`" @click="removeSession(item)">×</button></div></nav><div class="side-footer"><span class="dot"></span> 本机工作空间<br><small>知识内容由 WeKnora 管理</small></div></aside>
-<main><header><div><span class="eyebrow">UNIVERSITY PARTY AFFAIRS</span><h1>知识问答</h1><p>基于知识库，查找可靠依据。</p></div><div class="header-actions"><button id="modelSettings" class="subtle" @click="openModel">模型设置</button><a class="manage" href="http://127.0.0.1:8080/agent-bridge.html" target="_blank" rel="noopener noreferrer">管理知识库 ↗</a></div></header>
-<div class="content"><section id="workspace" v-if="connected"><div class="toolbar"><div><label for="kb">当前知识库</label><select id="kb" v-model="kb" :disabled="busy" @change="changeLibrary"><option v-for="item in libraries" :key="item.id" :value="item.id">{{item.name}}</option></select></div><button id="refresh" class="subtle" :disabled="busy" @click="refreshLibraries">刷新列表</button></div>
-<div class="chat card"><div id="messages" ref="messageList" class="messages" aria-live="polite"><div v-if="!messages.length" class="welcome"><div class="welcome-icon">✦</div><h2>你好，有什么可以帮你？</h2><p>选择知识库后输入问题，我会优先查找知识库，未找到时联网搜索。</p><div class="examples"><button class="example" @click="question='发展党员有哪些主要流程？'">发展党员有哪些主要流程？</button><button class="example" @click="question='党员组织关系如何转接？'">党员组织关系如何转接？</button></div></div><div v-for="(message,index) in messages" :key="index" :class="['message',message.role]"><div v-if="message.role==='assistant'" class="role">✦ 知识助手</div><div v-if="message.role==='user'">{{message.content}}</div><div v-else><div v-for="(line,i) in lines(message.content)" :key="i" :class="{'answer-heading':line.kind==='heading','answer-bullet':line.kind==='bullet','answer-space':line.kind==='space'}"><template v-if="line.kind==='bullet'">• </template><template v-for="(part,j) in line.parts" :key="j"><strong v-if="part.bold">{{part.text}}</strong><template v-else>{{part.text}}</template></template></div></div><div v-if="message.references?.length" class="refs">检索到的参考资料<div v-for="source in groups(message.references)" :key="source.name" class="ref">〔资料{{source.ids}}〕<a v-if="source.web && source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{source.name}} ↗</a><template v-else>{{source.name}}</template><span v-if="source.web">（联网搜索）</span></div></div><div v-if="message.truncated" class="refs">回答达到输出上限，内容可能不完整。</div></div></div><form id="chatForm" class="composer" @submit.prevent="submit"><textarea id="question" v-model="question" rows="2" placeholder="输入你的问题…" aria-label="输入问题" @keydown="onKey"></textarea><div><span>Enter 发送 · Shift + Enter 换行</span><button id="send" type="submit" :disabled="busy||!kb">发送 ↑</button></div></form></div></section><p id="status" class="status" role="status">{{status}}</p>
-<div v-if="showModel" class="modal-backdrop"><form id="modelForm" class="modal" @submit.prevent="saveModel"><h2>Agent 对话模型</h2><p>配置 Agent 自己使用的 OpenAI 兼容模型，知识库的 Embedding 模型仍在 WeKnora 中管理。</p><label>Base URL<input id="modelBase" v-model.trim="modelBase" type="url" required placeholder="例如 https://api.example.com/v1"></label><label>模型名称<input id="modelName" v-model.trim="modelName" required></label><label>API Key<input id="modelKey" v-model="modelKey" type="password" autocomplete="off" placeholder="首次配置时填写；留空保留已有密钥"></label><div class="model-actions"><button type="button" id="modelCancel" class="subtle" @click="showModel=false">取消</button><button type="submit">保存设置</button></div><p role="status">{{modelStatus}}</p></form></div></div><footer>高校党建知识助手 · 内容和引用请以原文为准</footer></main></div>
+  <div class="app-shell">
+    <Sidebar
+      :active-tab="activeTab"
+      :sessions="sessions"
+      :active-session-id="activeSession?.id || ''"
+      :websearch-online="websearchOnline"
+      :backend-online="backendOnline"
+      :busy="false"
+      @select-tab="(tab) => { activeTab = tab; if (tab === 'kb') activeKbId = ''; }"
+      @new-chat="handleNewChat"
+      @open-session="handleOpenSession"
+      @pin-session="handlePinSession"
+      @rename-session="handleRenameSession"
+      @delete-session="handleDeleteSession"
+      @open-models="showModelModal = true"
+    />
+
+    <main class="workspace-main">
+      <ChatView
+        v-if="activeTab === 'chat'"
+        :kbs="kbs"
+        :models="models"
+        :session="activeSession"
+        @session-created="handleSessionCreated"
+        @sessions-changed="loadSessions"
+      />
+      <KbDetailView
+        v-else-if="activeTab === 'kb' && activeKbId"
+        :kb-id="activeKbId"
+        :models="models"
+        @back="activeKbId = ''; loadKbs()"
+        @updated="loadKbs"
+      />
+      <KbListView
+        v-else
+        :kbs="kbs"
+        :models="models"
+        @open-kb="(id) => activeKbId = id"
+        @refresh="loadKbs"
+      />
+    </main>
+
+    <ModelSettingsModal
+      v-if="showModelModal"
+      :models="models"
+      @close="showModelModal = false"
+      @updated="loadModels"
+    />
+  </div>
 </template>
