@@ -43,6 +43,7 @@ const showSettings = ref(false);
 const settings = ref<SessionSettings>({
   max_rounds: 5,
   enable_rewrite: true,
+  enable_query_expansion: true,
   enable_rerank: false,
   rerank_model_id: '',
   enable_web_search: true,
@@ -353,6 +354,7 @@ function onKeydown(e: KeyboardEvent) {
         </select>
       </div>
       <div style="display: flex; flex-direction: column; justify-content: center; gap: 6px;">
+        <label><input v-model="settings.enable_query_expansion" type="checkbox" /> 扩展相近问法</label>
         <label><input v-model="settings.enable_rewrite" type="checkbox" /> 多轮问题改写与意图分类</label>
         <label><input v-model="settings.enable_rerank" type="checkbox" :disabled="!rerankModels.length" /> 启用 Rerank 精排</label>
         <label><input v-model="settings.include_wiki" type="checkbox" /> 联合检索 Wiki 维基</label>
@@ -445,6 +447,7 @@ function onKeydown(e: KeyboardEvent) {
                 >
                   <span class="badge badge-accent">{{ ri + 1 }}</span>
                   <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ rf.knowledge_title }}</span>
+                  <span v-if="rf.scope_label" class="badge">{{ rf.scope_label }}</span>
                   <span v-if="rf.source === 'web'" class="badge badge-blue">联网</span>
                   <span v-else-if="rf.chunk_type === 'wiki'" class="badge badge-blue">Wiki</span>
                   <span v-else-if="rf.match_sources?.includes('graph')" class="badge badge-amber">图谱</span>
@@ -520,6 +523,7 @@ function onKeydown(e: KeyboardEvent) {
         </div>
         <div class="modal-body">
           <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
+            <span v-if="activeRefDetail.ref.scope_label" class="badge badge-green">{{ activeRefDetail.ref.scope_label }}</span>
             <span v-if="activeRefDetail.ref.kb_name" class="badge badge-accent">{{ activeRefDetail.ref.kb_name }}</span>
             <span v-if="activeRefDetail.ref.page_no" class="badge">第 {{ activeRefDetail.ref.page_no }} 页</span>
             <span v-if="activeRefDetail.ref.section_title" class="badge">{{ activeRefDetail.ref.section_title }}</span>

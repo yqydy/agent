@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, AsyncIterator
 
 from .. import config, db
-from ..services import model_client, retriever, websearch
+from ..services import document_scope, model_client, retriever, websearch
 
 PROMPT_TEMPLATES: dict[str, dict[str, str]] = {
     "party_expert": {
@@ -49,6 +49,7 @@ class ChatContext:
     used_web_fallback: bool = False
     thinking_text: str = ""
     answer_text: str = ""
+    clarification: str = ""
 
 
 def _get_model_cfg(conn, model_id: str, model_type: str) -> dict[str, Any] | None:
@@ -91,9 +92,10 @@ async def plugin_rewrite_and_intent(ctx: ChatContext, chat_cfg: dict[str, Any]) 
         ctx.intent = "greeting"
         return
 
+    history_limit = int(ctx.settings.get("max_rounds", 5)) * 2
     history_text = "\n".join(
         f"{'用户' if m['role'] == 'user' else '助手'}: {m['content'][:500]}"
-        for m in ctx.history[-int(ctx.settings.get("max_rounds", 5)) * 2 :]
+        for m in (ctx.history[-history_limit:] if history_limit > 0 else [])
     ) or "（无历史对话）"
 
     attach_hint = ""
@@ -135,12 +137,14 @@ async def plugin_rewrite_and_intent(ctx: ChatContext, chat_cfg: dict[str, Any]) 
             rq = str(parsed.get("rewrite_query") or "").strip()
             intent = str(parsed.get("intent") or "kb_search").strip()
             if rq:
-                ctx.rewritten_query = rq
+                ctx.rewritten_query = document_scope.preserve_query(ctx.user_query, rq)
             allowed = {"greeting", "summarize", "follow_up", "web_search", "doc_only", "kb_search", "chitchat"}
             ctx.intent = intent if intent in allowed else "kb_search"
     except Exception:
         ctx.intent = "kb_search" if ctx.kb_ids else "chitchat"
 
+    if ctx.intent == "web_search" and not ctx.settings.get("enable_web_search", True):
+        ctx.intent = "kb_search"
     if not ctx.kb_ids and ctx.intent == "kb_search":
         ctx.intent = "web_search" if ctx.settings.get("enable_web_search", True) else "chitchat"
 
@@ -162,10 +166,21 @@ async def plugin_search(ctx: ChatContext) -> None:
         rerank_top_k=int(ctx.settings.get("rerank_top_k", 10)),
         rerank_threshold=float(ctx.settings.get("rerank_threshold", 0.3)),
         enable_mmr=bool(ctx.settings.get("enable_mmr", True)),
+        enable_query_expansion=bool(ctx.settings.get("enable_query_expansion", True)),
         include_wiki=bool(ctx.settings.get("include_wiki", True)),
         include_graph=bool(ctx.settings.get("include_graph", True)),
         expand_neighbors=True,
     )
+    # A deadline from the wrong graduating class is more harmful than asking a follow-up.
+    if hits and not re.search(r"对比|比较|分别|区别|历届|各校|不同学校", ctx.user_query):
+        schools = {h.school for h in hits if h.school}
+        cohorts = {h.cohort for h in hits if h.cohort}
+        query = ctx.rewritten_query or ctx.user_query
+        if re.search(r"毕业|转接|转出|介绍信|届|离校", query):
+            if len(schools) > 1 and not any(s in query for s in schools):
+                ctx.clarification = "资料涉及多所学校，请补充学校全称和毕业届别，以便核对适用的通知。"
+            elif len(cohorts) > 1 and not document_scope.COHORT.search(query):
+                ctx.clarification = "不同届别的通知要求可能不同，请说明你是哪一届毕业生。"
     ctx.references = [
         {
             "source": "kb",
@@ -179,7 +194,10 @@ async def plugin_search(ctx: ChatContext) -> None:
             "section_title": h.section_title,
             "chunk_type": h.chunk_type,
             "matched_question": h.matched_question,
+            "scope_label": h.scope_label,
+            "matched_passage": h.matched_passage,
             "content": (f"标准问：{h.content}\n标准答：{h.answer_content}" if h.answer_content else h.content),
+            "neighbor_context": h.neighbor_context,
             "vector_score": h.vector_score,
             "keyword_score": h.keyword_score,
             "rerank_score": h.rerank_score,
@@ -190,12 +208,15 @@ async def plugin_search(ctx: ChatContext) -> None:
     ]
 
 
+def _should_search_web(ctx: ChatContext) -> bool:
+    return ctx.settings.get("enable_web_search", True) is True and (
+        ctx.intent == "web_search" or (ctx.intent == "kb_search" and not ctx.references)
+    )
+
+
 async def plugin_web_fallback(ctx: ChatContext) -> None:
     """Trigger local open-websearch when intent is web_search or KB search returned empty."""
-    need_web = ctx.intent == "web_search" or (
-        ctx.intent == "kb_search" and not ctx.references and bool(ctx.settings.get("enable_web_search", True))
-    )
-    if not need_web:
+    if not _should_search_web(ctx):
         return
     web_refs = await websearch.search_web(ctx.rewritten_query or ctx.user_query, limit=5)
     if web_refs:
@@ -229,6 +250,8 @@ def _build_generation_messages(ctx: ChatContext) -> list[dict[str, str]]:
         ref_lines = []
         for idx, ref in enumerate(ctx.references, start=1):
             header = f"【资料{idx}】{ref.get('knowledge_title', '参考资料')}"
+            if ref.get("scope_label"):
+                header += f"（适用范围：{ref['scope_label']}）"
             if ref.get("page_no"):
                 header += f"（第 {ref['page_no']} 页）"
             if ref.get("section_title"):
@@ -236,6 +259,8 @@ def _build_generation_messages(ctx: ChatContext) -> list[dict[str, str]]:
             if ref.get("url"):
                 header += f"\n链接：{ref['url']}"
             ref_lines.append(f"{header}\n{ref['content'][:2500]}")
+            if ref.get("neighbor_context"):
+                ref_lines.append("相邻段落：\n" + ref["neighbor_context"][:1200])
         user_blocks.append("以下是检索到的参考资料：\n\n" + "\n\n".join(ref_lines))
 
     messages.append({"role": "user", "content": "\n\n".join(user_blocks)})
@@ -278,7 +303,7 @@ async def run_chat_pipeline_stream(ctx: ChatContext) -> AsyncIterator[dict[str, 
         yield {"event": "status", "data": {"stage": "search", "message": "正在检索知识库并重排…"}}
         await plugin_search(ctx)
 
-    if ctx.intent == "web_search" or (ctx.intent == "kb_search" and not ctx.references and ctx.settings.get("enable_web_search", True)):
+    if _should_search_web(ctx):
         yield {"event": "status", "data": {"stage": "websearch", "message": "知识库未命中，正在尝试联网搜索…"}}
         await plugin_web_fallback(ctx)
 
@@ -286,6 +311,12 @@ async def run_chat_pipeline_stream(ctx: ChatContext) -> AsyncIterator[dict[str, 
         "event": "references",
         "data": {"references": ctx.references, "used_web_fallback": ctx.used_web_fallback},
     }
+
+    if ctx.clarification:
+        ctx.answer_text = ctx.clarification
+        yield {"event": "delta", "data": {"content": ctx.answer_text}}
+        yield {"event": "done", "data": {"answer": ctx.answer_text, "thinking": "", "is_fallback": False}}
+        return
 
     # Fixed fallback when kb_search found neither KB chunks nor web results
     if ctx.intent == "kb_search" and not ctx.references and not ctx.attachments and ctx.settings.get("fallback_strategy") == "fixed":

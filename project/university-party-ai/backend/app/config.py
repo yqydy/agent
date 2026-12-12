@@ -21,6 +21,8 @@ WEBSEARCH_URL = os.environ.get("PARTY_WEBSEARCH_URL", "http://127.0.0.1:8317").r
 
 DEFAULT_CHUNKING: dict = {
     "chunk_size": 512,
+    "enable_parent_child": True,
+    "child_chunk_size": 200,
     "chunk_overlap": 50,
     "split_markers": ["\n\n", "\n", "。"],
     "keep_separator": True,
@@ -71,6 +73,7 @@ DEFAULT_SESSION_SETTINGS: dict = {
     "rerank_model_id": "",
     "enable_web_search": True,
     "enable_mmr": True,
+    "enable_query_expansion": True,
     "include_wiki": True,
     "include_graph": True,
     "embedding_top_k": 20,

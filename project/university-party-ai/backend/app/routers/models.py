@@ -4,12 +4,11 @@ from __future__ import annotations
 import uuid
 from urllib.parse import urlsplit
 
-import httpx
 from fastapi import APIRouter, HTTPException
 
 from .. import db
 from ..schemas import ModelCreate, ModelFetchRemoteRequest, ModelTestRequest, ModelUpdate
-from ..services import model_client
+from ..services import embedding, model_client
 
 router = APIRouter(prefix="/api/models", tags=["models"])
 
@@ -195,6 +194,8 @@ def update_model(model_id: str, payload: ModelUpdate):
         api_key = payload.api_key.strip() if (payload.api_key is not None and payload.api_key.strip()) else cur["api_key"]
         dimension = payload.dimension if payload.dimension is not None else cur["dimension"]
         is_default = (1 if payload.is_default else 0) if payload.is_default is not None else cur["is_default"]
+        if cur["type"] == "embedding" and (base_url, model_name, dimension) != embedding.identity(cur):
+            embedding.check_model_change(conn, model_id)
         if is_default:
             conn.execute("UPDATE models SET is_default = 0 WHERE type = ?", (cur["type"],))
         conn.execute(
@@ -217,6 +218,8 @@ def delete_model(model_id: str):
         if not row:
             raise HTTPException(status_code=404, detail="模型不存在。")
         mtype = row["type"]
+        if mtype == "embedding":
+            embedding.check_model_change(conn, model_id)
         was_default = bool(row["is_default"])
         conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
         if was_default:
@@ -243,17 +246,17 @@ async def fetch_remote_models(payload: ModelFetchRemoteRequest):
 
     is_ollama = payload.source == "local" or ":11434" in base_url
     try:
-        async with httpx.AsyncClient(timeout=12.0, follow_redirects=False) as client:
+        async with model_client.async_client() as client:
             if is_ollama:
                 root = f"{parsed.scheme}://{parsed.netloc}"
-                resp = await client.get(f"{root}/api/tags")
+                resp = await client.get(f"{root}/api/tags", timeout=12.0)
                 if resp.status_code < 400:
                     data = resp.json()
                     models = [str(m.get("name")) for m in (data.get("models") or []) if m.get("name")]
                     return {"models": sorted(set(models)), "source": "ollama"}
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             models_url = base_url if base_url.endswith("/models") else f"{base_url}/models"
-            resp = await client.get(models_url, headers=headers)
+            resp = await client.get(models_url, headers=headers, timeout=12.0)
             if resp.status_code >= 400:
                 raise HTTPException(status_code=400, detail=f"拉取模型列表失败（HTTP {resp.status_code}）。")
             data = resp.json()
@@ -291,7 +294,11 @@ async def test_model(payload: ModelTestRequest):
 
     if payload.id and res.get("ok"):
         with db.db_session() as conn:
+            if (payload.type, base_url.rstrip("/"), model_name) != (row["type"], row["base_url"].rstrip("/"), row["model_name"]):
+                return res
             if res.get("dimension"):
+                if row["dimension"] and int(res["dimension"]) != row["dimension"]:
+                    embedding.check_model_change(conn, payload.id)
                 conn.execute(
                     "UPDATE models SET verified_at = ?, dimension = ?, updated_at = ? WHERE id = ?",
                     (db.utc_now(), int(res["dimension"]), db.utc_now(), payload.id),

@@ -12,7 +12,7 @@ import numpy as np
 
 from .. import config, db
 from ..parsers import document_parser
-from . import chunker, graph_service, model_client, profile_service
+from . import chunk_snapshot, chunker, document_scope, embedding, graph_service, model_client, profile_service, reindex
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kb-ingest")
 
@@ -121,7 +121,7 @@ def process_document_sync(doc_id: str) -> None:
         auto_tag_cfg = db.json_loads_safe(kb_d.get("auto_tag_config_json"), {})
         profile_cfg = db.json_loads_safe(kb_d.get("profile_config_json"), {})
 
-        emb_cfg = _get_model_cfg(conn, kb_d.get("embedding_model_id", ""), "embedding")
+        emb_cfg = embedding.resolve(conn, kb_d["embedding_model_id"])
         chat_cfg = _get_model_cfg(conn, kb_d.get("chat_model_id", ""), "chat")
         vlm_model_id = ocr_cfg.get("vlm_model_id") or kb_d.get("vlm_model_id", "")
         vlm_cfg = _get_model_cfg(conn, vlm_model_id, "vlm")
@@ -248,6 +248,12 @@ def process_document_sync(doc_id: str) -> None:
                 }
             )
 
+        for parent in chunk_rows[:len(items)]:
+            for passage in chunker.search_passages(parent["content"], chunking_cfg):
+                chunk_rows.append({**parent, "id": str(uuid.uuid4()), "parent_chunk_id": parent["id"],
+                                   "chunk_type": "child", "content": passage,
+                                   "tokenized_content": db.tokenize_for_fts(passage) if keyword_enabled else ""})
+
         # Generate embeddings
         vectors: np.ndarray | None = None
         if vector_enabled and emb_cfg:
@@ -285,6 +291,10 @@ def process_document_sync(doc_id: str) -> None:
 
         # Persist atomically
         with db.db_session() as conn:
+            if vectors is not None:
+                embedding.bind_for_write(conn, kb_id, emb_cfg, vectors.shape[1])
+            document_scope.refresh(conn, doc_id, full_head)
+            chunk_snapshot.capture(conn, doc_id)
             db.delete_doc_fts(conn, doc_id)
             conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
             conn.execute("DELETE FROM chunk_images WHERE doc_id = ?", (doc_id,))
@@ -326,7 +336,8 @@ def process_document_sync(doc_id: str) -> None:
                     ),
                 )
                 if keyword_enabled and row["tokenized_content"]:
-                    db.sync_chunk_fts(conn, row["id"], kb_id, doc_id, row["tokenized_content"])
+                    conn.execute("INSERT INTO chunks_fts(chunk_id,kb_id,doc_id,tokenized_content) VALUES(?,?,?,?)",
+                                 (row["id"], kb_id, doc_id, row["tokenized_content"]))
 
             for img_row in saved_image_rows:
                 conn.execute(
@@ -391,6 +402,8 @@ def _reindex_existing_chunks_sync(
         _update_doc_status(doc_id, "embedding", f"正在重建向量索引（{len(rows)} 条）")
         vectors = model_client.embed_texts_sync(emb_cfg, texts)
     with db.db_session() as conn:
+        if vectors is not None:
+            embedding.bind_for_write(conn, kb_id, emb_cfg, vectors.shape[1])
         db.delete_doc_fts(conn, doc_id)
         for i, r in enumerate(rows):
             tok = db.tokenize_for_fts(texts[i]) if keyword_enabled else ""
@@ -420,7 +433,10 @@ def index_single_chunk_sync(kb_id: str, doc_id: str, chunk_id: str, text_for_ind
             return
         kb_d = dict(kb)
         indexing_cfg = db.json_loads_safe(kb_d["indexing_config_json"], {})
-        emb_cfg = _get_model_cfg(conn, kb_d.get("embedding_model_id", ""), "embedding")
+        emb_cfg = embedding.resolve(conn, kb_d["embedding_model_id"])
+        parent = conn.execute("SELECT * FROM chunks WHERE id=? AND doc_id=? AND chunk_type='text'",
+                              (chunk_id, doc_id)).fetchone()
+        passages = chunker.search_passages(text_for_index, json.loads(kb_d["chunking_config_json"])) if parent else []
 
     vector_enabled = bool(indexing_cfg.get("vector_enabled", True))
     keyword_enabled = bool(indexing_cfg.get("keyword_enabled", True))
@@ -428,14 +444,33 @@ def index_single_chunk_sync(kb_id: str, doc_id: str, chunk_id: str, text_for_ind
 
     emb_blob = None
     emb_dim = 0
+    vectors = None
     if vector_enabled and emb_cfg:
-        vectors = model_client.embed_texts_sync(emb_cfg, [text_for_index])
+        vectors = model_client.embed_texts_sync(emb_cfg, [text_for_index, *passages])
         if len(vectors) > 0:
             vec = np.asarray(vectors[0], dtype=np.float32)
             emb_blob = vec.tobytes()
             emb_dim = int(vec.shape[0])
 
     with db.db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if parent and not conn.execute("SELECT 1 FROM chunks WHERE id=? AND content=?", (chunk_id, text_for_index)).fetchone():
+            return
+        if emb_dim:
+            embedding.bind_for_write(conn, kb_id, emb_cfg, emb_dim)
+        if parent:
+            if parent["chunk_index"] < 3:
+                document_scope.refresh(conn, doc_id)
+            for i, text in enumerate(passages, 1):
+                child_id = str(uuid.uuid4())
+                now = db.utc_now()
+                tokens = db.tokenize_for_fts(text) if keyword_enabled else ""
+                conn.execute("""INSERT INTO chunks(id,kb_id,doc_id,chunk_index,chunk_type,parent_chunk_id,
+                    content,tokenized_content,embedding,embedding_dim,created_at,updated_at)
+                    VALUES(?,?,?,?,'child',?,?,?,?,?,?,?)""", (child_id, kb_id, doc_id, parent["chunk_index"],
+                    chunk_id, text, tokens, vectors[i].tobytes() if emb_dim else None, emb_dim, now, now))
+                if tokens:
+                    db.sync_chunk_fts(conn, child_id, kb_id, doc_id, tokens)
         conn.execute(
             "UPDATE chunks SET tokenized_content = ?, embedding = ?, embedding_dim = ?, updated_at = ? WHERE id = ?",
             (tok, emb_blob, emb_dim, db.utc_now(), chunk_id),
@@ -453,17 +488,23 @@ def enqueue_document(doc_id: str) -> None:
 
 
 def enqueue_kb_reindex(kb_id: str) -> int:
-    """Re-enqueue all documents in a knowledge base for full re-indexing."""
+    """Queue a single atomic rebuild. Ordinary document parsing is separate."""
     with db.db_session() as conn:
-        rows = conn.execute("SELECT id FROM documents WHERE kb_id = ?", (kb_id,)).fetchall()
-    for r in rows:
-        enqueue_document(r["id"])
-    return len(rows)
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM knowledge_bases WHERE id=? AND index_status='running'", (kb_id,)).fetchone():
+            raise ValueError("该库正在重建索引。")
+        if conn.execute("SELECT 1 FROM documents WHERE kb_id=? AND parse_status NOT IN ('completed','failed')", (kb_id,)).fetchone():
+            raise ValueError("有文档正在处理，请完成后再重建。")
+        count = conn.execute("SELECT COUNT(*) FROM documents WHERE kb_id=?", (kb_id,)).fetchone()[0]
+        conn.execute("UPDATE knowledge_bases SET index_status='running',index_error='' WHERE id=?", (kb_id,))
+    _EXECUTOR.submit(reindex.run_job, kb_id)
+    return count
 
 
 def mark_interrupted_jobs_failed() -> None:
     """On server startup, recover any documents left in transient parsing states."""
     with db.db_session() as conn:
+        conn.execute("UPDATE knowledge_bases SET index_status='failed',index_error='服务重启，已保留原索引。' WHERE index_status='running'")
         conn.execute(
             """
             UPDATE documents

@@ -166,6 +166,13 @@ function schedulePoll() {
     const busyDocs = documents.value.some((d) =>
       ['queued', 'parsing', 'ocr', 'chunking', 'question_gen', 'embedding'].includes(d.parse_status),
     );
+    if (kb.value?.index_status === 'running') {
+      const current = await api<KnowledgeBase>(`/api/kbs/${props.kbId}`);
+      if (current.id === kb.value?.id) {
+        kb.value = current;
+        if (current.index_status === 'completed') statusMsg.value = '索引重建完成。';
+      }
+    }
     if (busyDocs) {
       await loadDocs();
       await loadKb();
@@ -305,7 +312,16 @@ async function changeDocTag(d: DocumentItem, tagId: string) {
   await loadDocs();
 }
 
+async function restoreChunks(d: DocumentItem) {
+  if (!confirm('恢复上一次分段快照？当前分段会保存为新的快照。此操作只恢复分段、索引和修订记录。')) return;
+  try {
+    await api(`/api/documents/${d.id}/restore-chunks`, { method: 'POST' });
+    await refreshAll();
+  } catch (e) { statusMsg.value = (e as Error).message; }
+}
+
 async function reparseDoc(d: DocumentItem) {
+  if (!confirm('从原件重新解析会替换现有分段，包括人工修改和禁用状态。系统只保留最近一次分段快照。若只需更新索引，请使用全库重建。继续吗？')) return;
   await api(`/api/documents/${d.id}/reparse`, { method: 'POST' });
   await loadDocs();
 }
@@ -435,7 +451,7 @@ async function saveKbSettings() {
         },
       }),
     });
-    statusMsg.value = '知识库设置已保存。若修改了向量模型、分块规则或开启了图谱抽取，可点击「一键重建全库索引」。';
+    statusMsg.value = '知识库设置已保存。新增检索方式后请重建索引。分块规则只适用于新文档或重新解析。';
     await loadKb();
     emit('updated');
   } finally {
@@ -454,11 +470,11 @@ async function generateProfile() {
 }
 
 async function reindexAll() {
-  if (!confirm('确定重新解析并重建当前知识库全部文档的索引？')) return;
+  if (!confirm('确定使用现有分段重建索引？人工校订和修订记录将保留。')) return;
   const res = await api<{ queued_documents: number }>(`/api/kbs/${props.kbId}/reindex`, { method: 'POST' });
   statusMsg.value = `已将 ${res.queued_documents} 个文档加入重建索引队列。`;
   activeTab.value = 'docs';
-  await loadDocs();
+  await refreshAll();
 }
 
 function formatSize(bytes: number): string {
@@ -563,7 +579,8 @@ function statusLabel(d: DocumentItem): string {
 
     <!-- Body -->
     <div style="flex: 1; overflow-y: auto; padding: 20px 28px;">
-      <!-- Pre-KB Readiness / Dimension Mismatch Warning -->
+      <p v-if="kb.index_status === 'running'" role="status">正在重建索引，完成前仍可查询原索引。</p>
+    <p v-if="kb.index_status === 'failed'" role="alert">重建失败，已保留原索引。{{ kb.index_error }}</p>
       <div
         v-if="!kb.readiness?.ready || kb.readiness?.dimension_mismatch"
         style="padding: 11px 14px; border-radius: 10px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; font-size: 12.5px;"
@@ -785,6 +802,7 @@ function statusLabel(d: DocumentItem): string {
                   </td>
                   <td style="padding: 10px 12px; text-align: right; white-space: nowrap;">
                     <button class="btn btn-sm" @click="jumpToChunks(d.id)">分段</button>
+                    <button v-if="d.has_snapshot" class="btn btn-sm" @click="restoreChunks(d)">恢复分段</button>
                     <button class="btn btn-sm" style="margin-left: 4px;" title="重新解析" @click="reparseDoc(d)">
                       <RefreshCw :size="12" />
                     </button>

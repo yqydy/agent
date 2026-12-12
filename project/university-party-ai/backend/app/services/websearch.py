@@ -4,16 +4,15 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
-
 from .. import config
+from . import model_client
 
 
 async def check_health() -> bool:
     """Return True if local open-websearch plugin is reachable."""
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            resp = await client.get(f"{config.WEBSEARCH_URL}/health")
+        async with model_client.async_client() as client:
+            resp = await client.get(f"{config.WEBSEARCH_URL}/health", timeout=2.0)
             return resp.status_code == 200
     except Exception:
         return False
@@ -22,8 +21,8 @@ async def check_health() -> bool:
 async def search_web(query: str, limit: int = 5) -> list[dict[str, Any]]:
     """Query local open-websearch plugin and return sanitized references."""
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.get(f"{config.WEBSEARCH_URL}/v1/search", params={"q": query})
+        async with model_client.async_client() as client:
+            resp = await client.get(f"{config.WEBSEARCH_URL}/v1/search", params={"q": query}, timeout=45.0)
             if resp.status_code >= 400:
                 return []
             payload = resp.json()

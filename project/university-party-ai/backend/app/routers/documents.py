@@ -15,7 +15,7 @@ from openpyxl import load_workbook
 
 from .. import config, db
 from ..schemas import BatchDocActionRequest, DocumentUpdate, FaqItemCreate, FaqItemUpdate, ManualDocRequest, UrlImportRequest
-from ..services import ingest_worker
+from ..services import chunk_snapshot, document_scope, ingest_worker
 
 router = APIRouter(tags=["documents"])
 
@@ -85,7 +85,7 @@ def _serialize_doc(row) -> dict:
 def list_documents(kb_id: str, tag_id: str = "", folder_path: str = "", q: str = ""):
     with db.db_session() as conn:
         _ensure_kb(conn, kb_id)
-        sql = "SELECT * FROM documents WHERE kb_id = ? AND source_type != 'faq'"
+        sql = "SELECT *, EXISTS(SELECT 1 FROM chunk_snapshots WHERE doc_id=documents.id) AS has_snapshot FROM documents WHERE kb_id = ? AND source_type != 'faq'"
         params: list = [kb_id]
         if tag_id:
             sql += " AND (tag_id = ? OR tag_ids_json LIKE ?)"
@@ -319,7 +319,7 @@ def update_document(doc_id: str, payload: DocumentUpdate):
             raise HTTPException(status_code=404, detail="文档不存在。")
         cur = dict(row)
         new_tag_ids = payload.tag_ids if payload.tag_ids is not None else db.json_loads_safe(cur.get("tag_ids_json"), [])
-        new_tag_id = payload.tag_id if payload.tag_id is not None else (new_tag_ids[0] if new_tag_ids else cur["tag_id"])
+        new_tag_id = payload.tag_id if payload.tag_id is not None else (new_tag_ids[0] if new_tag_ids else ("" if payload.tag_ids is not None else cur["tag_id"]))
         if payload.tag_id is not None and payload.tag_ids is None:
             new_tag_ids = [payload.tag_id] if payload.tag_id else []
         new_folder = _normalize_folder(payload.folder_path) if payload.folder_path is not None else cur.get("folder_path", "/")
@@ -337,6 +337,8 @@ def update_document(doc_id: str, payload: DocumentUpdate):
                 doc_id,
             ),
         )
+        if payload.title is not None:
+            document_scope.refresh(conn, doc_id)
         updated = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         return _serialize_doc(updated)
 
@@ -348,6 +350,23 @@ def reparse_document(doc_id: str):
         if not row:
             raise HTTPException(status_code=404, detail="文档不存在。")
     ingest_worker.enqueue_document(doc_id)
+    return {"success": True}
+
+
+@router.post("/api/documents/{doc_id}/restore-chunks")
+def restore_chunks(doc_id: str):
+    with db.db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT parse_status FROM documents WHERE id=?", (doc_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "文档不存在。")
+        if row["parse_status"] not in ("completed", "failed"):
+            raise HTTPException(409, "文档处理中，请稍后再恢复。")
+        try:
+            chunk_snapshot.restore(conn, doc_id)
+            document_scope.refresh(conn, doc_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     return {"success": True}
 
 

@@ -69,6 +69,9 @@ def isolated_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(model_client, "embed_texts", mock_embed_async)
     monkeypatch.setattr(model_client, "embed_texts_sync", mock_embed_sync)
 
+    # No live summary or profile calls in isolated tests. Tests may supply specific replies.
+    monkeypatch.setattr(model_client, "chat_completion_sync", lambda *a, **kw: "")
+
     # Seed default chat & embedding models
     with db.db_session() as conn:
         now = db.utc_now()
@@ -647,3 +650,257 @@ def test_readiness_providers_chunk_preview_and_batch_ops(isolated_app):
 
     client.post(f"/api/kbs/{kb_id}/documents/batch", json={"doc_ids": [d2["id"]], "action": "delete"})
     assert len(client.get(f"/api/kbs/{kb_id}/documents").json()) == 1
+
+
+def test_rebuild_preserves_edits_and_failure_keeps_old_index(isolated_app, monkeypatch):
+    client, _ = isolated_app
+    from app import db
+    from app.services import ingest_worker, model_client
+
+    monkeypatch.setattr(ingest_worker._EXECUTOR, "submit", lambda fn, *args: fn(*args))
+    kid = client.post("/api/kbs", json={"name": "校订"}).json()["id"]
+    did = client.post(f"/api/kbs/{kid}/documents/manual",
+                      json={"title": "原件", "content": "原始正文"}).json()["id"]
+    url = f"/api/documents/{did}"
+    cid = client.get(url + "/chunks").json()["items"][0]["id"]
+    client.patch(f"/api/chunks/{cid}", json={"content": "校订记录", "enable_status": "disabled"}).raise_for_status()
+    client.post(url + "/chunks", json={"content": "保留修订"}).raise_for_status()
+    client.post(f"/api/kbs/{kid}/wiki/pages", json={"title": "试验", "content": "保留修订"}).raise_for_status()
+    before = client.get(url + "/chunks").json()["items"]
+    client.post(f"/api/kbs/{kid}/reindex").raise_for_status()
+    assert client.get(f"/api/kbs/{kid}").json()["index_status"] == "completed"
+    assert client.get(url + "/chunks").json()["items"] == before
+    assert before[0]["revisions"] and before[0]["enable_status"] == "disabled"
+    with db.db_session() as conn:
+        assert conn.execute("SELECT count(*) FROM kb_vec_16").fetchone()[0] == 3
+    payload = {"query": "保留修订", "kb_ids": [kid], "vector_threshold": 0.0}
+    hits = client.post("/api/retrieve-test", json=payload).json()["hits"]
+    assert len(hits) == 2 and all(h["chunk_id"] != cid for h in hits)
+    with patch.object(model_client, "embed_texts_sync", side_effect=ValueError("测试中断")):
+        client.post(f"/api/kbs/{kid}/reindex").raise_for_status()
+    assert client.get(f"/api/kbs/{kid}").json()["index_status"] == "failed"
+    assert client.post("/api/retrieve-test", json=payload).json()["hits"] == hits
+    client.post(url + "/reparse").raise_for_status()
+    assert client.get(url + "/chunks").json()["items"][0]["content"] == "原始正文"
+    client.post(url + "/restore-chunks").raise_for_status()
+    assert client.get(url + "/chunks").json()["items"] == before
+    client.delete(f"/api/kbs/{kid}").raise_for_status()
+    with db.db_session() as conn:
+        assert conn.execute("SELECT count(*) FROM kb_vec_16").fetchone()[0] == 0
+
+
+def test_model_spaces_are_isolated_and_locked(isolated_app, monkeypatch):
+    from app.services import model_client
+    client, _ = isolated_app
+
+    def embed(cfg, texts):
+        offset = int(cfg["model_name"][-1])
+        return np.eye(cfg["dimension"], dtype=np.float32)[[offset] * len(texts)]
+
+    async def async_embed(cfg, texts):
+        return embed(cfg, texts)
+
+    monkeypatch.setattr(model_client, "embed_texts_sync", embed)
+    monkeypatch.setattr(model_client, "embed_texts", async_embed)
+    models, kids = [], []
+    for i, dimension in enumerate((16, 16, 32)):
+        model = client.post("/api/models", json={"name": f"m{i}", "type": "embedding",
+            "model_name": f"emb{i}", "dimension": dimension, "base_url": "http://127.0.0.1:1/v1"}).json()
+        models.append(model["id"])
+        kid = client.post("/api/kbs", json={"name": f"k{i}", "embedding_model_id": model["id"]}).json()["id"]
+        kids.append(kid)
+        client.post(f"/api/kbs/{kid}/documents/manual", json={"title": f"d{i}", "content": "联合检索"}).raise_for_status()
+    result = client.post("/api/retrieve-test", json={"query": "联合检索", "kb_ids": kids, "mode": "vector",
+                                                      "vector_threshold": 0.95}).json()
+    assert {hit["kb_id"] for hit in result["hits"]} == set(kids)
+    for alt in models[1:]:
+        assert client.patch(f"/api/kbs/{kids[0]}", json={"embedding_model_id": alt}).status_code == 409
+    assert client.patch(f"/api/models/{models[0]}", json={"model_name": "swapped"}).status_code == 409
+    assert client.delete(f"/api/models/{models[0]}").status_code == 409
+    assert client.patch(f"/api/models/{models[0]}", json={"api_key": "replacement"}).is_success
+
+
+def test_filters_before_topk_and_route_switches(isolated_app):
+    client, _ = isolated_app
+    from app.services import model_client
+
+    kid = client.post("/api/kbs", json={"name": "范围验证"}).json()["id"]
+    url = f"/api/kbs/{kid}"
+
+    def search(**options):
+        payload = dict(query="filterprobe", kb_ids=[kid], embedding_top_k=1, mode="keyword",
+                       vector_threshold=0, **options)
+        return client.post("/api/retrieve-test", json=payload).json()["hits"]
+
+    for i in range(8):
+        client.post(url + "/documents/manual", json={"title": str(i), "content": "filterprobe"}).raise_for_status()
+    doc = client.post(url + "/documents/manual", json={"title": "目标", "content": "filterprobe " + "extra " * 40}).json()
+    tags = [client.post(url + "/tags", json={"name": t}).json()["id"] for t in ["甲", "乙"]]
+    client.patch("/api/documents/" + doc["id"], json={"tag_ids": tags}).raise_for_status()
+    assert search(doc_ids=[doc["id"]])[0]["doc_id"] == doc["id"]
+    assert search(tag_ids=tags[1:])[0]["doc_id"] == doc["id"]
+    client.post(url + "/wiki/pages", json={"title": "全局", "content": "filterprobe"}).raise_for_status()
+    assert not search(folder_path="/不存在")
+    client.patch(url, json={"indexing_config": {"keyword_enabled": False, "vector_enabled": False,
+                                                 "wiki_enabled": False}}).raise_for_status()
+    with patch.object(model_client, "embed_texts", new_callable=AsyncMock) as embed:
+        for mode in ["keyword", "hybrid", "vector"]:
+            res = client.post("/api/retrieve-test", json={"query": "filterprobe", "kb_ids": [kid], "mode": mode})
+            assert res.json()["hits"] == []
+        embed.assert_not_awaited()
+    faq = client.post("/api/kbs", json={"name": "问答", "kb_type": "faq"}).json()["id"]
+    tag = client.post(f"/api/kbs/{faq}/tags", json={"name": "高校"}).json()["id"]
+    client.post(f"/api/kbs/{faq}/faq", json={"question": "filterprobe", "answer": "答复", "tag_id": tag})
+    hits = client.post("/api/retrieve-test", json={"query": "filterprobe", "kb_ids": [faq],
+                                                    "tag_ids": [tag], "mode": "keyword"}).json()["hits"]
+    assert [h["answer_content"] for h in hits] == ["答复"]
+
+
+def test_web_and_history_off_even_for_explicit_web_intent():
+    from app.pipeline import chat_pipeline as cp
+    ctx = cp.ChatContext("sid", "新问题", ["kb"], {"enable_web_search": False, "max_rounds": 0},
+                         [{"role": "user", "content": "不应发送的历史"}])
+    with patch.object(cp.model_client, "chat_completion", new_callable=AsyncMock,
+                      return_value='{"intent":"web_search"}') as rewrite, \
+            patch.object(cp.websearch, "search_web", new_callable=AsyncMock) as web:
+        asyncio.run(cp.plugin_rewrite_and_intent(ctx, {}))
+        assert ctx.intent == "kb_search"
+        assert "不应发送的历史" not in str(rewrite.call_args.args)
+        assert "不应发送的历史" not in str(cp._build_generation_messages(ctx))
+        for intent in ("web_search", "kb_search"):
+            ctx.intent = intent
+            asyncio.run(cp.plugin_web_fallback(ctx))
+        web.assert_not_awaited()
+
+
+def test_legacy_vector_backfill_is_idempotent_and_filters_disabled_parents(isolated_app):
+    """Rows produced by the old schema have blobs and no sqlite-vec tables."""
+    client, _ = isolated_app
+    from app import db
+    from app.services import retriever
+
+    kid = client.post("/api/kbs", json={"name": "存量数据"}).json()["id"]
+    now = db.utc_now()
+    with db.db_session() as conn:
+        conn.execute("UPDATE knowledge_bases SET embedding_model_id='' WHERE id=?", (kid,))
+        conn.execute("""INSERT INTO documents(id,kb_id,title,created_at,updated_at,parse_status)
+                        VALUES('legacy',?,'旧文档',?,?,'completed')""", (kid, now, now))
+        for cid, idx, status, kind, parent in [
+            ("active", 0, "enabled", "text", ""),
+            ("hidden", 1, "disabled", "text", ""),
+            ("generated", 2, "enabled", "generated_question", "hidden"),
+        ]:
+            conn.execute("""INSERT INTO chunks(id,kb_id,doc_id,chunk_index,content,enable_status,
+                chunk_type,parent_chunk_id,embedding,embedding_dim,created_at,updated_at)
+                VALUES(?,?,'legacy',?,?,?,?,?,?,16,?,?)""",
+                (cid, kid, idx, cid, status, kind, parent, _fake_vec("测试").tobytes(), now, now))
+    db.init_db()
+    db.init_db()
+    hits = asyncio.run(retriever.retrieve("测试", [kid], mode="vector", expand_neighbors=True))
+    assert [h.chunk_id for h in hits] == ["active"]
+    assert hits[0].neighbor_context == ""
+    assert client.get(f"/api/kbs/{kid}").json()["embedding_model_id"] == "m-emb"
+    with db.db_session() as conn:
+        assert conn.execute("SELECT count(*) FROM kb_vec_16").fetchone()[0] == 3
+
+
+def test_rebuild_conflict_leaves_concurrent_edit_intact(isolated_app, monkeypatch):
+    from app import db
+    from app.services import model_client, reindex
+
+    client, _ = isolated_app
+    kid = client.post("/api/kbs", json={"name": "并发校验"}).json()["id"]
+    doc = client.post(f"/api/kbs/{kid}/documents/manual", json={"title": "初稿", "content": "初稿"}).json()
+    cid = client.get(f"/api/documents/{doc['id']}/chunks").json()["items"][0]["id"]
+    real_embed = model_client.embed_texts_sync
+
+    def race(cfg, texts):
+        with db.db_session() as conn:
+            conn.execute("UPDATE chunks SET enable_status='disabled',updated_at=? WHERE id=?", (db.utc_now(), cid))
+        return real_embed(cfg, texts)
+
+    monkeypatch.setattr(model_client, "embed_texts_sync", race)
+    with pytest.raises(ValueError, match="变更"):
+        reindex.rebuild(kid)
+    with db.db_session() as conn:
+        assert conn.execute("SELECT enable_status FROM chunks WHERE id=?", (cid,)).fetchone()[0] == "disabled"
+        assert conn.execute("SELECT count(*) FROM kb_vec_16").fetchone()[0] == 1
+
+
+def test_scope_precedes_topk_and_survives_rewrite(isolated_app):
+    from app.pipeline import chat_pipeline as cp
+    client, _ = isolated_app
+    kid = client.post("/api/kbs", json={"name": "通知库"}).json()["id"]
+    ids = []
+    for school, cohort in [("岭南大学", "2031"), ("滨江大学", "2031"), ("岭南大学", "2030")]:
+        result = client.post(f"/api/kbs/{kid}/documents/manual", json={
+            "title": "毕业通知", "content": f"发布机关 {school}党委组织部\n资料范围 {school}{cohort}届毕业生\n\n转接申请交至学院。"
+        }).raise_for_status().json()
+        ids.append(result["id"])
+    def hits(q, mode="hybrid"):
+        return client.post("/api/retrieve-test", json={
+            "query": q, "kb_ids": [kid], "mode": mode, "embedding_top_k": 1, "vector_threshold": 0,
+        }).raise_for_status().json()["hits"]
+    question = "请问岭南大学2031届毕业生转接申请交到哪里？"
+    for mode in ("keyword", "vector", "hybrid"):
+        assert hits(question, mode)[0]["doc_id"] == ids[0]
+    assert hits("岭南大学2032届毕业生转接申请") == []
+    assert hits("海湾大学2031届毕业生转接申请") == []
+    ctx = cp.ChatContext("sid", question, [kid], {}, [])
+    with patch.object(cp.model_client, "chat_completion", new_callable=AsyncMock,
+                      return_value='{"rewrite_query":"转接申请","intent":"kb_search"}'):
+        asyncio.run(cp.plugin_rewrite_and_intent(ctx, {}))
+    asyncio.run(cp.plugin_search(ctx))
+    assert {ref["doc_id"] for ref in ctx.references} == {ids[0]}
+    assert "岭南大学 · 2031届" in cp._build_generation_messages(ctx)[-1]["content"]
+    ambiguous = cp.ChatContext("sid", "岭南大学毕业生如何转接？", [kid], {}, [])
+    asyncio.run(cp.plugin_search(ambiguous))
+    assert "届" in ambiguous.clarification
+
+
+def test_parent_child_edits_index_rebuild_and_disabled_parents(isolated_app):
+    from app import db
+    from app.services import reindex
+    client, _ = isolated_app
+    kid = client.post("/api/kbs", json={"name": "资料", "chunking_config": {
+        "enable_parent_child": True, "child_chunk_size": 100, "chunk_size": 600,
+    }}).json()["id"]
+    text = "材料按项目编号分别登记。" * 12 + "报送时需携带校验凭据。" + "签收后留存副本。" * 12
+    did = client.post(f"/api/kbs/{kid}/documents/manual", json={"title": "指南", "content": text}).json()["id"]
+    def lookup(q):
+        return client.post("/api/retrieve-test", json={"kb_ids": [kid], "query": q, "mode": "keyword"}).json()["hits"]
+    def child_count():
+        with db.db_session() as conn:
+            return conn.execute("SELECT count(*) FROM chunks WHERE doc_id=? AND chunk_type='child'", (did,)).fetchone()[0]
+    items = client.get(f"/api/documents/{did}/chunks").json()["items"]
+    assert len(items) == 1 and child_count() > 1
+    cid = items[0]["id"]
+    hits = lookup("校验凭据")
+    assert len(hits) == 1 and hits[0]["chunk_id"] == cid and hits[0]["content"] == text
+    assert "校验凭据" in hits[0]["matched_passage"]
+    client.patch(f"/api/chunks/{cid}", json={"enable_status": "disabled"}).raise_for_status()
+    assert not lookup("校验凭据")
+    changed = text.replace("校验凭据", "证明原件")
+    client.patch(f"/api/chunks/{cid}", json={"content": changed, "enable_status": "enabled"}).raise_for_status()
+    assert not lookup("校验凭据")
+    assert "证明原件" in lookup("证明原件")[0]["matched_passage"]
+    for flag in (False, True):
+        client.patch(f"/api/kbs/{kid}", json={"chunking_config": {"enable_parent_child": flag}}).raise_for_status()
+        reindex.rebuild(kid)
+        assert bool(child_count()) == flag
+        assert lookup("证明原件")[0]["chunk_id"] == cid
+        assert not lookup("校验凭据")
+
+
+def test_synonym_switch_and_historical_scope(isolated_app):
+    client, _ = isolated_app
+    kid = client.post("/api/kbs", json={"name": "办法"}).json()["id"]
+    for title in ("工作办法（2011年版）历史资料", "工作办法（2028年版）"):
+        client.post(f"/api/kbs/{kid}/documents/manual", json={"title": title, "content": "需办理函调。"})
+    def search(query, expand):
+        return client.post("/api/retrieve-test", json={
+            "kb_ids": [kid], "query": query, "mode": "keyword", "enable_query_expansion": expand,
+        }).raise_for_status().json()["hits"]
+    assert not search("发函", False)
+    assert [h["doc_title"] for h in search("发函", True)] == ["工作办法（2028年版）"]
+    assert [h["doc_title"] for h in search("2011年版函调", True)] == ["工作办法（2011年版）历史资料"]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 import jieba
+import sqlite_vec
 
 from . import config
 
@@ -27,6 +29,11 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     target = db_path or config.DB_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), timeout=15.0, check_same_thread=False)
+    conn.enable_load_extension(True)
+    try:
+        sqlite_vec.load(conn)
+    finally:
+        conn.enable_load_extension(False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -46,6 +53,47 @@ def db_session(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+
+
+_readers: queue.LifoQueue | None = None
+
+
+@contextmanager
+def reader_pool():
+    """Keep warm readers only for the application lifetime, never for ad-hoc scripts."""
+    global _readers
+    pool = queue.LifoQueue(maxsize=8)
+    _readers = pool
+    try:
+        yield
+    finally:
+        _readers = None
+        while not pool.empty():
+            pool.get_nowait().close()
+
+
+@contextmanager
+def read_session() -> Iterator[sqlite3.Connection]:
+    """A checked-out connection has exactly one user and never retains a WAL snapshot."""
+    pool = _readers
+    try:
+        conn = pool.get_nowait() if pool is not None else None
+    except queue.Empty:
+        conn = None
+    if conn is None:
+        conn = get_connection()
+        conn.execute("PRAGMA query_only=ON")
+    try:
+        yield conn
+    finally:
+        conn.rollback()
+        if pool is not None and pool is _readers:
+            try:
+                pool.put_nowait(conn)
+            except queue.Full:
+                conn.close()
+        else:
+            conn.close()
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
@@ -174,6 +222,11 @@ def init_db(db_path: Path | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_chunks_kb ON chunks(kb_id);
             CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id, chunk_index);
             CREATE INDEX IF NOT EXISTS idx_chunks_parent ON chunks(parent_chunk_id);
+
+            CREATE TABLE IF NOT EXISTS chunk_snapshots (
+                doc_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                model_id TEXT NOT NULL, payload BLOB NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS chunk_revisions (
                 id TEXT PRIMARY KEY,
@@ -346,6 +399,62 @@ def init_db(db_path: Path | None = None) -> None:
         _ensure_column(conn, "documents", "folder_path", "TEXT NOT NULL DEFAULT '/'")
         _ensure_column(conn, "documents", "profile_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "documents", "tag_ids_json", "TEXT NOT NULL DEFAULT '[]'")
+        from .services import document_scope
+        _ensure_column(conn, "documents", "school", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "documents", "cohort", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "documents", "edition", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "documents", "historical", "INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_document_scope ON documents(kb_id,school,cohort,edition)")
+        _ensure_column(conn, "documents", "scope_ready", "INTEGER NOT NULL DEFAULT 0")
+        for doc in conn.execute("SELECT id FROM documents WHERE scope_ready=0 AND source_type!='faq'").fetchall():
+            document_scope.refresh(conn, doc["id"])
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_scope ON chunks(kb_id,enable_status,doc_id,embedding_dim,chunk_type,parent_chunk_id,id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_wiki_vectors ON wiki_pages(kb_id,status,embedding_dim,id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_dim ON chunks(kb_id,embedding_dim)")
+        _ensure_column(conn, "knowledge_bases", "index_status", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "knowledge_bases", "index_error", "TEXT NOT NULL DEFAULT ''")
+        # Pin the previously implicit default for legacy libraries before defaults change.
+        conn.execute("""
+            UPDATE knowledge_bases SET embedding_model_id = (
+                SELECT id FROM models WHERE type='embedding' ORDER BY is_default DESC,updated_at DESC LIMIT 1
+            ) WHERE embedding_model_id='' AND EXISTS (SELECT 1 FROM models WHERE type='embedding')
+              AND (EXISTS (SELECT 1 FROM chunks WHERE kb_id=knowledge_bases.id AND embedding_dim>0)
+                OR EXISTS (SELECT 1 FROM wiki_pages WHERE kb_id=knowledge_bases.id AND embedding_dim>0))
+        """)
+        dims = conn.execute("SELECT embedding_dim FROM chunks WHERE embedding_dim>0 UNION SELECT embedding_dim FROM wiki_pages WHERE embedding_dim>0").fetchall()
+        for row in dims:
+            ensure_vector_index(conn, row[0])
+
+
+def ensure_vector_index(conn: sqlite3.Connection, dim: int) -> None:
+    """Create a derived, transactionally maintained cosine index once per vector width."""
+    dim = int(dim)
+    if not 1 <= dim <= 16384:
+        raise ValueError("不支持的向量维度。")
+    table = f"kb_vec_{dim}"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+        return
+    # Include backfill and triggers in the caller's transaction, including on first use.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+            return
+    conn.execute(f"CREATE VIRTUAL TABLE {table} USING vec0(id TEXT PRIMARY KEY, embedding float[{dim}] distance_metric=cosine)")
+    for source, prefix in (("chunks", ""), ("wiki_pages", "wiki:")):
+        conn.execute(f"""INSERT INTO {table}(id,embedding)
+            SELECT '{prefix}'||id,embedding FROM {source}
+            WHERE embedding_dim={dim} AND length(embedding)={4*dim}""")
+        for event in ("INSERT", "UPDATE OF embedding,embedding_dim", "DELETE"):
+            op = event.split()[0]
+            statements = []
+            if op != "INSERT":
+                statements.append(f"DELETE FROM {table} WHERE id='{prefix}'||OLD.id AND OLD.embedding_dim={dim};")
+            if op != "DELETE":
+                statements.append(f"""INSERT INTO {table}(id,embedding)
+                    SELECT '{prefix}'||NEW.id,NEW.embedding
+                    WHERE NEW.embedding_dim={dim} AND NEW.embedding IS NOT NULL;""")
+            conn.execute(f"""CREATE TRIGGER {table}_{source}_{op} AFTER {event} ON {source}
+                            BEGIN {' '.join(statements)} END""")
 
 
 def tokenize_for_fts(text: str) -> str:

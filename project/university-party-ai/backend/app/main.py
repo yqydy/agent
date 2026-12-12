@@ -11,14 +11,16 @@ from fastapi.staticfiles import StaticFiles
 
 from . import config, db
 from .routers import chat, chunks, documents, graph, images, kbs, models, retrieve, system, wiki
-from .services import ingest_worker
+from .services import ingest_worker, model_client
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
     ingest_worker.mark_interrupted_jobs_failed()
-    yield
+    async with model_client.connection_pools():
+        with db.reader_pool():
+            yield
 
 
 app = FastAPI(title="高校党建知识库", lifespan=lifespan)

@@ -400,7 +400,7 @@ def delete_relation(relation_id: str) -> bool:
         return cur.rowcount > 0
 
 
-def search_graph_chunk_ids(kb_ids: list[str], query: str, limit: int = 10) -> list[tuple[str, str]]:
+def search_graph_chunk_ids(kb_ids: list[str], query: str, limit: int | None = 10) -> list[tuple[str, str]]:
     """Find chunks connected to entities matching the query (plus 1-hop graph neighbors)."""
     if not kb_ids or not query.strip():
         return []
@@ -408,7 +408,7 @@ def search_graph_chunk_ids(kb_ids: list[str], query: str, limit: int = 10) -> li
     if not tokens:
         return []
     ph = ",".join("?" for _ in kb_ids)
-    with db.db_session() as conn:
+    with db.read_session() as conn:
         entities = [dict(r) for r in conn.execute(f"SELECT * FROM graph_entities WHERE kb_id IN ({ph})", kb_ids).fetchall()]
         if not entities:
             return []

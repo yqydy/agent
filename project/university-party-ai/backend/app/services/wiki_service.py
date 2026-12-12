@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from .. import db
-from . import model_client
+from . import embedding, model_client
 
 _WIKILINK_BRACKET_RE = re.compile(r"\[\[([^\]|]+?)(?:\|([^\]]+?))?\]\]")
 _WIKILINK_MD_RE = re.compile(r"\[[^\]]+\]\(wiki://([^)\s]+)\)")
@@ -78,10 +78,13 @@ def _prune_revisions(conn, page_id: str) -> None:
 
 def _index_wiki_page_sync(kb_id: str, page_id: str, title: str, content: str) -> None:
     text = f"{title}\n{content}".strip()
-    tok = db.tokenize_for_fts(text)
     with db.db_session() as conn:
-        kb = conn.execute("SELECT embedding_model_id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
-        emb_cfg = _get_model_cfg(conn, kb["embedding_model_id"] if kb else "", "embedding")
+        kb = conn.execute("SELECT embedding_model_id,indexing_config_json FROM knowledge_bases WHERE id=?", (kb_id,)).fetchone()
+        if not kb:
+            return
+        options = db.json_loads_safe(kb["indexing_config_json"], {})
+        tok = db.tokenize_for_fts(text) if options.get("keyword_enabled", True) or not options.get("vector_enabled", True) else ""
+        emb_cfg = embedding.resolve(conn, kb["embedding_model_id"]) if options.get("vector_enabled", True) else None
 
     emb_blob = None
     emb_dim = 0
@@ -97,6 +100,8 @@ def _index_wiki_page_sync(kb_id: str, page_id: str, title: str, content: str) ->
             emb_dim = 0
 
     with db.db_session() as conn:
+        if emb_dim:
+            embedding.bind_for_write(conn, kb_id, emb_cfg, emb_dim)
         conn.execute(
             "UPDATE wiki_pages SET tokenized_content = ?, embedding = ?, embedding_dim = ? WHERE id = ?",
             (tok, emb_blob, emb_dim, page_id),

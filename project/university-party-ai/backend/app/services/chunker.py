@@ -145,3 +145,19 @@ def chunk_segments(
             )
             chunk_idx += 1
     return results
+
+
+def search_passages(text: str, options: dict) -> list[str]:
+    """Smaller search units point to the original, editable, citeable parent."""
+    size = int(options.get("child_chunk_size", 200))
+    if not options.get("enable_parent_child", True) or len(text) <= size:
+        return []
+    pieces = _recursive_split(text, size, ["\n\n", "\n", "。", "；", "，"], True)
+    # Avoid indexing tiny tails, and keep duplicate paragraphs from flooding Top-K.
+    parts = []
+    for piece in pieces:
+        if parts and (len(piece) < 32 or len(parts[-1]) < 32):
+            parts[-1] += "\n" + piece
+        else:
+            parts.append(piece)
+    return list(dict.fromkeys(parts)) if len(parts) > 1 else []

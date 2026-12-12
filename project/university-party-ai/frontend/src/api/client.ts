@@ -66,6 +66,9 @@ export interface KnowledgeBase {
   chat_model_id: string;
   vlm_model_id: string;
   embedding_dimension: number;
+  embedding_locked: boolean;
+  index_status: '' | 'running' | 'failed' | 'completed';
+  index_error: string;
   is_initialized: boolean;
   readiness: {
     ready: boolean;
@@ -73,6 +76,8 @@ export interface KnowledgeBase {
     dimension_mismatch: boolean;
   };
   chunking_config: {
+    enable_parent_child?: boolean;
+    child_chunk_size?: number;
     chunk_size: number;
     chunk_overlap: number;
     split_markers: string[];
@@ -131,6 +136,7 @@ export interface DocFolder {
 }
 
 export interface DocumentItem {
+  has_snapshot?: boolean;
   id: string;
   kb_id: string;
   source_type: 'file' | 'url' | 'manual' | 'faq';
@@ -309,6 +315,9 @@ export interface RetrieveHit {
   content: string;
   answer_content: string;
   matched_question: string;
+  scope_label: string;
+  matched_passage: string;
+  evidence_score: number;
   page_no: number;
   section_title: string;
   source_type: string;
@@ -323,6 +332,7 @@ export interface RetrieveHit {
 export interface SessionSettings {
   max_rounds: number;
   enable_rewrite: boolean;
+  enable_query_expansion: boolean;
   enable_rerank: boolean;
   rerank_model_id: string;
   enable_web_search: boolean;
@@ -351,6 +361,8 @@ export interface ChatReference {
   section_title?: string;
   chunk_type?: string;
   matched_question?: string;
+  scope_label?: string;
+  matched_passage?: string;
   content: string;
   url?: string;
   vector_score?: number;

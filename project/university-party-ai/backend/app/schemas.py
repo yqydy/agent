@@ -63,6 +63,8 @@ class BatchDocActionRequest(BaseModel):
 
 
 class ChunkingConfig(BaseModel):
+    enable_parent_child: bool = True
+    child_chunk_size: int = Field(default=200, ge=80, le=1024)
     chunk_size: int = Field(default=512, ge=100, le=4096)
     chunk_overlap: int = Field(default=50, ge=0, le=1024)
     split_markers: list[str] = Field(default_factory=lambda: ["\n\n", "\n", "。"])
@@ -295,6 +297,7 @@ class RetrieveTestRequest(BaseModel):
     rerank_top_k: int = Field(default=10, ge=1, le=50)
     rerank_threshold: float = Field(default=0.3, ge=0.0, le=1.0)
     enable_mmr: bool = True
+    enable_query_expansion: bool = True
     include_wiki: bool = True
     include_graph: bool = True
     folder_path: str = ""
@@ -309,6 +312,7 @@ class SessionSettings(BaseModel):
     rerank_model_id: str = ""
     enable_web_search: bool = True
     enable_mmr: bool = True
+    enable_query_expansion: bool = True
     include_wiki: bool = True
     include_graph: bool = True
     embedding_top_k: int = Field(default=20, ge=1, le=100)

@@ -105,8 +105,10 @@ const chatModelId = ref(
 const vectorEnabled = ref(props.initialKb?.indexing_config?.vector_enabled ?? true);
 const keywordEnabled = ref(props.initialKb?.indexing_config?.keyword_enabled ?? true);
 
+const parentChild = ref(props.initialKb?.chunking_config?.enable_parent_child ?? true);
+const childSize = ref(props.initialKb?.chunking_config?.child_chunk_size ?? 200);
 const chunkSize = ref(props.initialKb?.chunking_config?.chunk_size || 512);
-const chunkOverlap = ref(props.initialKb?.chunking_config?.chunk_overlap || 50);
+const chunkOverlap = ref(props.initialKb?.chunking_config?.chunk_overlap ?? 50);
 const markersText = ref(
   props.initialKb?.chunking_config?.split_markers?.map((m) => m.replace(/\n/g, '\\n')).join(',') || '\\n\\n,\\n,。',
 );
@@ -204,12 +206,14 @@ async function refreshProfile() {
 }
 
 async function reindexAll() {
-  if (!props.initialKb || !confirm('确定重新解析并重建当前知识库全部文档的索引？')) return;
+  if (!props.initialKb || !confirm('按已保存的配置重建当前分段和 Wiki 索引？将保留人工校订、禁用状态和修订记录。')) return;
   reindexing.value = true;
   try {
     const res = await api<{ queued_documents: number }>(`/api/kbs/${props.initialKb.id}/reindex`, { method: 'POST' });
-    statusMsg.value = `已将 ${res.queued_documents} 个文档加入重建队列。`;
+    statusMsg.value = `已提交索引重建（${res.queued_documents} 个文档及 Wiki）。`;
     emit('reindexed');
+  } catch (e) {
+    statusMsg.value = (e as Error).message;
   } finally {
     reindexing.value = false;
   }
@@ -234,6 +238,8 @@ async function submitForm() {
       chat_model_id: chatModelId.value,
       vlm_model_id: vlmModelId.value,
       chunking_config: {
+        enable_parent_child: parentChild.value,
+        child_chunk_size: childSize.value,
         chunk_size: chunkSize.value,
         chunk_overlap: chunkOverlap.value,
         split_markers: markers.length ? markers : ['\\n\\n', '\\n', '。'],
@@ -432,7 +438,7 @@ async function submitForm() {
             <div>
               <label class="field-label">Embedding 向量模型 <span style="color: #ef4444;">*</span></label>
               <div style="display: flex; gap: 8px;">
-                <select v-model="embeddingModelId" class="select">
+                <select v-model="embeddingModelId" :disabled="initialKb?.embedding_locked" class="select">
                   <option value="">{{ embModels.length ? '跟随系统默认向量模型' : '未配置向量模型（请先添加）' }}</option>
                   <option v-for="m in embModels" :key="m.id" :value="m.id">
                     {{ m.name }} {{ m.dimension ? `(${m.dimension}维)` : '' }}
@@ -442,7 +448,7 @@ async function submitForm() {
                   <Plus :size="13" /> 配置模型
                 </button>
               </div>
-              <p class="field-hint">用于文档切片向量化与语义检索；更换模型后需在「存储引擎」重建索引。</p>
+              <p class="field-hint">已有向量的知识库会锁定模型。需要更换时，请新建知识库并重新导入。</p>
             </div>
 
             <div>
@@ -465,7 +471,7 @@ async function submitForm() {
             <div style="border: 1px solid var(--border); border-radius: 8px; padding: 14px; background: #fafafa;">
               <strong style="font-size: 13.5px; display: block; margin-bottom: 6px;">本机 SQLite 混合检索存储</strong>
               <p class="field-hint" style="margin: 0;">
-                采用单机零依赖的 SQLite WAL + FTS5 中文分词全文索引 + NumPy 向量矩阵检索，数据保存在本机用户目录 `UniversityPartyAI\party-ai.sqlite`。
+                采用单机零依赖的 SQLite WAL + FTS5 中文分词全文索引 + sqlite-vec 余弦检索，数据保存在本机用户目录 `UniversityPartyAI\party-ai.sqlite`。
               </p>
             </div>
             <div style="display: flex; gap: 20px; font-size: 13px;">
@@ -508,6 +514,11 @@ async function submitForm() {
             <label style="display: flex; align-items: center; gap: 6px; font-size: 13px;">
               <input v-model="keepSeparator" type="checkbox" /> 保留切分分隔符
             </label>
+            <label><input v-model="parentChild" type="checkbox" /> 父子分块检索</label>
+            <label v-if="parentChild" class="field-label">子段长度（字）
+              <input v-model.number="childSize" type="number" min="80" max="1024" class="input" />
+            </label>
+            <p class="field-hint">短片段参与检索，引用保留完整原段。开启后会增加向量生成量。已有资料保存设置后需重建索引。</p>
 
             <div style="border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: #fafafa;">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">

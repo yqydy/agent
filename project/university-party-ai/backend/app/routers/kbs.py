@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException
 
 from .. import config, db
 from ..schemas import DocFolderCreate, DocFolderRename, KbCreate, KbUpdate, TagCreate
-from ..services import ingest_worker, profile_service
+from ..services import embedding, ingest_worker, profile_service
 
 router = APIRouter(prefix="/api/kbs", tags=["knowledge_bases"])
 
@@ -25,7 +25,7 @@ def _serialize_kb(conn, row) -> dict:
     kb_id = d["id"]
     doc_cnt = conn.execute("SELECT COUNT(*) FROM documents WHERE kb_id = ? AND source_type != 'faq'", (kb_id,)).fetchone()[0]
     chunk_cnt = conn.execute(
-        "SELECT COUNT(*) FROM chunks WHERE kb_id = ? AND chunk_type != 'generated_question'",
+        "SELECT COUNT(*) FROM chunks WHERE kb_id = ? AND chunk_type IN ('text','faq')",
         (kb_id,),
     ).fetchone()[0]
     wiki_cnt = conn.execute("SELECT COUNT(*) FROM wiki_pages WHERE kb_id = ?", (kb_id,)).fetchone()[0]
@@ -36,27 +36,19 @@ def _serialize_kb(conn, row) -> dict:
 
     # Compute KB readiness & dimension consistency
     emb_id = d.get("embedding_model_id") or ""
-    emb_row = None
-    if emb_id:
-        emb_row = conn.execute("SELECT id, name, dimension FROM models WHERE id = ? AND type = 'embedding'", (emb_id,)).fetchone()
-    if not emb_row:
-        emb_row = conn.execute("SELECT id, name, dimension FROM models WHERE type = 'embedding' ORDER BY is_default DESC, updated_at DESC LIMIT 1").fetchone()
-
+    emb_row = embedding.resolve(conn, emb_id)
     missing: list[str] = []
     if indexing_cfg.get("vector_enabled", True) and not emb_row:
         missing.append("未配置 Embedding 向量模型")
     if (indexing_cfg.get("graph_enabled") or db.json_loads_safe(d.get("extract_config_json"), {}).get("enabled")) and not conn.execute("SELECT id FROM models WHERE type = 'chat' LIMIT 1").fetchone():
         missing.append("开启了图谱抽取但未配置对话模型")
 
-    existing_dims = [
-        r[0]
-        for r in conn.execute(
-            "SELECT DISTINCT embedding_dim FROM chunks WHERE kb_id = ? AND embedding_dim > 0",
-            (kb_id,),
-        ).fetchall()
-    ]
-    cur_dim = int(emb_row["dimension"]) if (emb_row and emb_row["dimension"]) else int(d.get("embedding_dimension") or 0)
-    dim_mismatch = bool(existing_dims and cur_dim and any(ed != cur_dim for ed in existing_dims))
+    existing_dims = embedding.dimensions(conn, kb_id)
+    cur_dim = int((emb_row or {}).get("dimension") or d.get("embedding_dimension") or 0)
+    dim_mismatch = bool(indexing_cfg["vector_enabled"] and
+                        (len(existing_dims) > 1 or (cur_dim and existing_dims - {cur_dim})))
+    if dim_mismatch:
+        missing.append("向量维度不一致，请重建全库索引")
 
     return {
         "id": d["id"],
@@ -67,6 +59,9 @@ def _serialize_kb(conn, row) -> dict:
         "chat_model_id": d["chat_model_id"],
         "vlm_model_id": d["vlm_model_id"],
         "embedding_dimension": cur_dim,
+        "index_status": d["index_status"],
+        "index_error": d["index_error"],
+        "embedding_locked": bool(existing_dims and emb_row),
         "is_initialized": bool(d.get("is_initialized", 1)),
         "readiness": {
             "ready": len(missing) == 0,
@@ -109,15 +104,10 @@ def create_kb(payload: KbCreate):
     kb_id = str(uuid.uuid4())
     now = db.utc_now()
     with db.db_session() as conn:
-        emb_dim = 0
-        if payload.embedding_model_id:
-            er = conn.execute("SELECT dimension FROM models WHERE id = ?", (payload.embedding_model_id,)).fetchone()
-            if er:
-                emb_dim = int(er["dimension"] or 0)
-        else:
-            er = conn.execute("SELECT dimension FROM models WHERE type = 'embedding' ORDER BY is_default DESC LIMIT 1").fetchone()
-            if er:
-                emb_dim = int(er["dimension"] or 0)
+        model = embedding.resolve(conn, payload.embedding_model_id)
+        if payload.embedding_model_id and not model:
+            raise HTTPException(400, "指定的向量模型不存在或类型错误。")
+        emb_dim = model["dimension"] if model else 0
 
         conn.execute(
             """
@@ -134,7 +124,7 @@ def create_kb(payload: KbCreate):
                 payload.name.strip(),
                 payload.description.strip(),
                 payload.kb_type,
-                payload.embedding_model_id,
+                model["id"] if model and payload.indexing_config.vector_enabled else payload.embedding_model_id,
                 payload.chat_model_id,
                 payload.vlm_model_id,
                 emb_dim,
@@ -181,10 +171,21 @@ def get_kb(kb_id: str):
 @router.patch("/{kb_id}")
 def update_kb(kb_id: str, payload: KbUpdate):
     with db.db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="知识库不存在。")
         cur = dict(row)
+        model_id = cur["embedding_model_id"]
+        if payload.embedding_model_id is not None and model_id != payload.embedding_model_id:
+            if model_id and embedding.resolve(conn, model_id) and embedding.dimensions(conn, kb_id):
+                raise HTTPException(409, "知识库已有向量，不能直接更换模型。请新建知识库并重新导入。")
+            model = embedding.resolve(conn, payload.embedding_model_id)
+            if payload.embedding_model_id and not model:
+                raise HTTPException(400, "指定的向量模型不存在或类型错误。")
+            model_id = payload.embedding_model_id
+            conn.execute("UPDATE knowledge_bases SET embedding_dimension=? WHERE id=?",
+                         (model["dimension"] if model else 0, kb_id))
         conn.execute(
             """
             UPDATE knowledge_bases
@@ -198,7 +199,7 @@ def update_kb(kb_id: str, payload: KbUpdate):
             (
                 payload.name.strip() if payload.name is not None else cur["name"],
                 payload.description.strip() if payload.description is not None else cur["description"],
-                payload.embedding_model_id if payload.embedding_model_id is not None else cur["embedding_model_id"],
+                model_id,
                 payload.chat_model_id if payload.chat_model_id is not None else cur["chat_model_id"],
                 payload.vlm_model_id if payload.vlm_model_id is not None else cur["vlm_model_id"],
                 (1 if payload.is_initialized else 0) if payload.is_initialized is not None else cur.get("is_initialized", 1),
@@ -356,7 +357,10 @@ def reindex_kb(kb_id: str):
         row = conn.execute("SELECT id FROM knowledge_bases WHERE id = ?", (kb_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="知识库不存在。")
-    count = ingest_worker.enqueue_kb_reindex(kb_id)
+    try:
+        count = ingest_worker.enqueue_kb_reindex(kb_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"success": True, "queued_documents": count}
 
 
@@ -388,6 +392,10 @@ def create_tag(kb_id: str, payload: TagCreate):
 @router.delete("/tags/{tag_id}")
 def delete_tag(tag_id: str):
     with db.db_session() as conn:
-        conn.execute("UPDATE documents SET tag_id = '' WHERE tag_id = ?", (tag_id,))
+        for doc in conn.execute("SELECT id,tag_id,tag_ids_json FROM documents WHERE tag_id=? OR tag_ids_json LIKE ?", (tag_id, f'%"{tag_id}"%')):
+            tags = [t for t in db.json_loads_safe(doc["tag_ids_json"], []) if t != tag_id]
+            conn.execute("UPDATE documents SET tag_id=?,tag_ids_json=? WHERE id=?",
+                         (tags[0] if tags else "", json.dumps(tags), doc["id"]))
+        conn.execute("UPDATE chunks SET section_title='' WHERE chunk_type='faq' AND section_title=?", (tag_id,))
         conn.execute("DELETE FROM knowledge_tags WHERE id = ?", (tag_id,))
     return {"success": True}

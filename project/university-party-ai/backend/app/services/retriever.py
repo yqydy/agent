@@ -1,13 +1,15 @@
 """Hybrid Retriever: Vector + FTS5 BM25 + Wiki RAG + GraphRAG + RRF + Rerank + MMR."""
 from __future__ import annotations
 
+import asyncio
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 from .. import db
-from . import graph_service, model_client
+from . import document_scope, embedding, graph_service, model_client, relevance
 
 
 @dataclass
@@ -33,6 +35,11 @@ class RetrievedChunk:
     final_score: float = 0.0
     match_sources: list[str] = field(default_factory=list)
     neighbor_context: str = ""
+    evidence_score: float = 0.0
+    school: str = ""
+    cohort: str = ""
+    scope_label: str = ""
+    matched_passage: str = ""
     _vec: np.ndarray | None = None
 
 
@@ -48,33 +55,23 @@ def _get_model_cfg(conn, model_id: str, model_type: str) -> dict[str, Any] | Non
     return dict(row) if row else None
 
 
-def _resolve_embedding_model_for_kbs(conn, kb_ids: list[str]) -> dict[str, Any] | None:
-    if kb_ids:
-        placeholders = ",".join("?" for _ in kb_ids)
-        rows = conn.execute(
-            f"SELECT embedding_model_id FROM knowledge_bases WHERE id IN ({placeholders})",
-            kb_ids,
-        ).fetchall()
-        for r in rows:
-            if r["embedding_model_id"]:
-                cfg = _get_model_cfg(conn, r["embedding_model_id"], "embedding")
-                if cfg:
-                    return cfg
-    return _get_model_cfg(conn, "", "embedding")
-
-
 def _apply_mmr(items: list[RetrievedChunk], limit: int, lambda_param: float = 0.7) -> list[RetrievedChunk]:
     """Maximal Marginal Relevance deduplication using vectors or token Jaccard."""
     if len(items) <= 1:
         return items[:limit]
     selected: list[RetrievedChunk] = []
     remaining = list(items)
+    token_cache: dict[str, set[str]] = {}
+
+    def tokens(item):
+        if item.chunk_id not in token_cache:
+            token_cache[item.chunk_id] = set(db.tokenize_for_fts(item.content).split())
+        return token_cache[item.chunk_id]
 
     def similarity(a: RetrievedChunk, b: RetrievedChunk) -> float:
-        if a._vec is not None and b._vec is not None and a._vec.shape == b._vec.shape:
+        if a.kb_id == b.kb_id and a._vec is not None and b._vec is not None and a._vec.shape == b._vec.shape:
             return float(np.dot(a._vec, b._vec))
-        ta = set(db.tokenize_for_fts(a.content).split())
-        tb = set(db.tokenize_for_fts(b.content).split())
+        ta, tb = tokens(a), tokens(b)
         if not ta or not tb:
             return 0.0
         return len(ta & tb) / len(ta | tb)
@@ -95,32 +92,147 @@ def _apply_mmr(items: list[RetrievedChunk], limit: int, lambda_param: float = 0.
     return selected
 
 
-def _build_filter_sql(
-    kb_ids: list[str],
-    tag_ids: list[str],
-    doc_ids: list[str],
-    folder_path: str = "",
-) -> tuple[str, list[Any]]:
-    kb_ph = ",".join("?" for _ in kb_ids)
-    clauses = [
-        f"c.kb_id IN ({kb_ph})",
-        "d.enable_status = 'enabled'",
-        "c.enable_status = 'enabled'",
+def _scope(kb_ids, tags, docs, folder, scope):
+    """Apply identical visibility rules before each route's candidate limit."""
+    where = [
+        "c.kb_id IN (SELECT value FROM json_each(?))",
+        "d.enable_status='enabled'", "c.enable_status='enabled'",
+        """(c.chunk_type NOT IN ('generated_question','child') OR EXISTS
+            (SELECT 1 FROM chunks parent WHERE parent.id=c.parent_chunk_id
+             AND parent.doc_id=c.doc_id AND parent.enable_status='enabled'))""",
     ]
-    params: list[Any] = list(kb_ids)
-    if tag_ids:
-        t_ph = ",".join("?" for _ in tag_ids)
-        clauses.append(f"d.tag_id IN ({t_ph})")
-        params.extend(tag_ids)
-    if doc_ids:
-        d_ph = ",".join("?" for _ in doc_ids)
-        clauses.append(f"c.doc_id IN ({d_ph})")
-        params.extend(doc_ids)
-    clean_folder = (folder_path or "").strip().rstrip("/")
-    if clean_folder and clean_folder != "/":
-        clauses.append("(d.folder_path = ? OR d.folder_path LIKE ?)")
-        params.extend([clean_folder, f"{clean_folder}/%"])
-    return " AND ".join(clauses), params
+    args = [json.dumps(kb_ids)]
+    if tags:
+        where.append("""((c.chunk_type='faq' AND c.section_title IN (SELECT value FROM json_each(?)))
+            OR (c.chunk_type!='faq' AND (d.tag_id IN (SELECT value FROM json_each(?))
+            OR EXISTS (SELECT 1 FROM json_each(d.tag_ids_json) WHERE value IN (SELECT value FROM json_each(?))))))""")
+        args.extend([json.dumps(tags)] * 3)
+    if docs:
+        where.append("c.doc_id IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(docs))
+    if folder:
+        where.append("(d.folder_path=? OR instr(d.folder_path, ?)=1)")
+        args.extend((folder, folder + "/"))
+    constraint, extra = scope.sql()
+    where.append(constraint)
+    return " AND ".join(where), args + extra
+
+
+def _recall(query, routes, vectors, tags, docs, folder, top_k, enable_mmr, scope, expanded):
+    """Score inside SQLite. Fetch text only for the bounded union of visible candidates."""
+    raw_vec, raw_fts, graph = [], [], {}
+    kb_ids = list(routes)
+    wiki = [kid for kid, r in routes.items() if r["wiki"] and not (tags or docs or folder or scope.explicit)]
+    graph_ids = [kid for kid, r in routes.items() if r["graph"]]
+    limit = min(1000, max(32, top_k * 10))
+    wiki_filter = "status='published' AND kb_id IN (SELECT value FROM json_each(?)) AND length(trim(content))>0"
+    with db.read_session() as conn:
+        conn.execute("BEGIN")
+        for key, qvec in vectors.items():
+            group = [kid for kid, r in routes.items() if r["model"] == key]
+            where, args = _scope(group, tags, docs, folder, scope)
+            dim = int(qvec.size)
+            table = f"kb_vec_{dim}"
+            eligible = f"""SELECT c.id FROM chunks c JOIN documents d ON d.id=c.doc_id
+                           WHERE {where} AND c.embedding_dim=?"""
+            args.append(dim)
+            pages = [kid for kid in group if kid in wiki]
+            if pages:
+                eligible += f" UNION ALL SELECT 'wiki:'||id FROM wiki_pages WHERE {wiki_filter} AND embedding_dim=?"
+                args.extend([json.dumps(pages), dim])
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                raise ValueError("未找到对应维度的向量索引，请重建知识库索引。")
+            rows = conn.execute(f"""SELECT id, distance FROM {table}
+                WHERE embedding MATCH ? AND k=? AND id IN ({eligible}) ORDER BY distance""",
+                [np.asarray(qvec, dtype=np.float32).tobytes(), limit, *args]).fetchall()
+            raw_vec.extend((row["id"], 1.0 - row["distance"]) for row in rows if row["distance"] is not None)
+
+        keyword = [kid for kid, r in routes.items() if r["keyword"]]
+        # Wiki-only libraries have no document RAG routes but still index published pages.
+        pages = [kid for kid in wiki if routes[kid]["wiki_keyword"]]
+        expression = db.sanitize_fts5_query(query) if keyword or pages else ""
+        if expression and expanded:
+            expression += " OR " + " OR ".join(f'"{word}"' for word in expanded)
+        if expression:
+            where, args = _scope(keyword, tags, docs, folder, scope)
+            raw_fts = conn.execute(f"""
+                SELECT f.chunk_id, bm25(chunks_fts) AS bm FROM chunks_fts f
+                CROSS JOIN chunks c ON c.id=f.chunk_id CROSS JOIN documents d ON d.id=c.doc_id
+                WHERE chunks_fts MATCH ? AND {where} ORDER BY bm LIMIT ?
+            """, [expression, *args, limit]).fetchall()
+            if pages:
+                raw_fts.extend(conn.execute(f"""
+                    SELECT 'wiki:'||w.id,bm25(wiki_pages_fts) AS bm FROM wiki_pages_fts f
+                    CROSS JOIN wiki_pages w ON w.id=f.page_id
+                    WHERE wiki_pages_fts MATCH ? AND w.status='published' AND length(trim(w.content))>0
+                      AND w.kb_id IN (SELECT value FROM json_each(?)) ORDER BY bm LIMIT ?
+                """, [expression, json.dumps(pages), top_k]).fetchall())
+
+        if graph_ids:
+            graph = dict(graph_service.search_graph_chunk_ids(graph_ids, query, limit=None))
+        ids = set(graph) | {r[0] for r in raw_vec} | {r[0] for r in raw_fts}
+        if not ids:
+            return {}, [], [], {}
+        where, args = _scope(kb_ids, tags, docs, folder, scope)
+        chunk_ids = json.dumps([x for x in ids if not x.startswith("wiki:")])
+        vec_column = "c.embedding" if enable_mmr else "NULL"
+        rows = conn.execute(f"""
+            WITH matched(id) AS (SELECT value FROM json_each(?)),
+            wanted(id) AS (SELECT id FROM matched UNION
+                SELECT parent_chunk_id FROM chunks WHERE id IN matched AND chunk_type IN ('generated_question','child'))
+            SELECT c.id,c.kb_id,c.doc_id,d.title AS doc_title,d.filename,d.school,d.cohort,d.edition,d.historical,c.chunk_index,c.chunk_type,
+                   c.parent_chunk_id,c.content,c.tokenized_content,c.answer_content,c.page_no,
+                   c.section_title,c.source_type,{vec_column} AS embedding
+            FROM chunks c JOIN documents d ON d.id=c.doc_id
+            WHERE c.id IN wanted AND {where}
+        """, [chunk_ids, *args]).fetchall()
+        by_id = {r["id"]: dict(r) for r in rows}
+        page_ids = [x[5:] for x in ids if x.startswith("wiki:")]
+        if wiki and page_ids:
+            for w in conn.execute(f"""SELECT id,kb_id,title,slug,substr(content,1,4000) AS content,
+                    tokenized_content,{'embedding' if enable_mmr else 'NULL'} AS embedding
+                    FROM wiki_pages WHERE id IN (SELECT value FROM json_each(?)) AND {wiki_filter}""",
+                    (json.dumps(page_ids), json.dumps(wiki))):
+                wid = "wiki:" + w["id"]
+                by_id[wid] = dict(id=wid, kb_id=w["kb_id"], doc_id=w["id"], doc_title="Wiki · " + w["title"],
+                    filename=w["slug"], chunk_index=0, chunk_type="wiki", content=w["content"],
+                    tokenized_content=w["tokenized_content"], answer_content="", page_no=0,
+                    section_title="Wiki 维基页面", source_type="wiki", embedding=w["embedding"])
+        for row in by_id.values():
+            row["kb_name"] = routes[row["kb_id"]]["name"]
+        graph = {cid: hint for cid, hint in graph.items() if cid in by_id and by_id[cid]["kb_id"] in graph_ids}
+        return by_id, raw_vec, raw_fts, dict(list(graph.items())[:10])
+
+
+def _plan(kb_ids, mode, include_wiki, include_graph, enable_rerank, rerank_model_id, query):
+    routes, models = {}, {}
+    with db.read_session() as conn:
+        rows = conn.execute("""SELECT id,name,embedding_model_id,indexing_config_json
+                            FROM knowledge_bases WHERE id IN (SELECT value FROM json_each(?))""",
+                            (json.dumps(kb_ids),)).fetchall()
+        for row in rows:
+            kid = row["id"]
+            cfg = db.json_loads_safe(row["indexing_config_json"], {})
+            key = None
+            if mode != "keyword" and cfg.get("vector_enabled", True):
+                model = embedding.resolve(conn, row["embedding_model_id"])
+                if model:
+                    dims = embedding.dimensions(conn, kid)
+                    if len(dims) > 1 or (model["dimension"] and dims - {model["dimension"]}):
+                        raise ValueError("知识库向量维度不一致，请先重建索引。")
+                    if dims:
+                        key = (*embedding.identity(model)[:2], next(iter(dims)))
+                        models[key] = model
+            routes[kid] = dict(name=row["name"], model=key,
+                wiki_keyword=mode != "vector" and (cfg.get("keyword_enabled", True) or not cfg.get("vector_enabled", True)),
+                keyword=mode != "vector" and cfg.get("keyword_enabled", True),
+                wiki=include_wiki and cfg.get("wiki_enabled", True),
+                graph=include_graph and cfg.get("graph_enabled", False))
+        rerank = _get_model_cfg(conn, rerank_model_id, "rerank") if enable_rerank else None
+        if enable_rerank and (not rerank or (rerank_model_id and rerank["id"] != rerank_model_id)):
+            raise ValueError("所选精排模型不可用，请配置 Rerank 模型或关闭精排。")
+        scope = document_scope.resolve(conn, query, kb_ids)
+    return routes, models, rerank, scope
 
 
 async def retrieve(
@@ -141,190 +253,72 @@ async def retrieve(
     tag_ids: list[str] | None = None,
     doc_ids: list[str] | None = None,
     expand_neighbors: bool = False,
+    enable_query_expansion: bool = True,
 ) -> list[RetrievedChunk]:
     """Execute hybrid retrieval: Search (Chunks + Wiki + GraphRAG) -> Merge(RRF) -> Rerank -> MMR."""
     if not query.strip() or not kb_ids:
         return []
 
-    tag_ids = tag_ids or []
-    doc_ids = doc_ids or []
-    where_sql, base_params = _build_filter_sql(kb_ids, tag_ids, doc_ids, folder_path=folder_path)
-
-    with db.db_session() as conn:
-        emb_cfg = _resolve_embedding_model_for_kbs(conn, kb_ids)
-        rerank_cfg = _get_model_cfg(conn, rerank_model_id, "rerank") if enable_rerank else None
-        kb_ph = ",".join("?" for _ in kb_ids)
-        kb_rows = conn.execute(
-            f"SELECT id, name, indexing_config_json FROM knowledge_bases WHERE id IN ({kb_ph})",
-            kb_ids,
-        ).fetchall()
-        kb_names = {r["id"]: r["name"] for r in kb_rows}
-        wiki_kb_ids = [
-            r["id"]
-            for r in kb_rows
-            if include_wiki and bool(db.json_loads_safe(r["indexing_config_json"], {}).get("wiki_enabled", True))
-        ]
-
-        rows = conn.execute(
-            f"""
-            SELECT c.id, c.kb_id, kb.name AS kb_name, c.doc_id, d.title AS doc_title,
-                   d.filename, c.chunk_index, c.chunk_type, c.parent_chunk_id,
-                   c.content, c.tokenized_content, c.answer_content, c.page_no, c.section_title,
-                   c.source_type, c.embedding, c.embedding_dim
-            FROM chunks c
-            JOIN documents d ON d.id = c.doc_id
-            JOIN knowledge_bases kb ON kb.id = c.kb_id
-            WHERE {where_sql}
-            """,
-            base_params,
-        ).fetchall()
-
-        wiki_rows = []
-        if wiki_kb_ids and not doc_ids and not tag_ids:
-            w_ph = ",".join("?" for _ in wiki_kb_ids)
-            wiki_rows = conn.execute(
-                f"""
-                SELECT id, kb_id, slug, title, content, tokenized_content, embedding, embedding_dim
-                FROM wiki_pages
-                WHERE kb_id IN ({w_ph}) AND status = 'published' AND length(trim(content)) > 0
-                """,
-                wiki_kb_ids,
-            ).fetchall()
-
-    if not rows and not wiki_rows:
+    routes, models, rerank_cfg, scope = await asyncio.to_thread(
+        _plan, kb_ids, mode, include_wiki, include_graph, enable_rerank, rerank_model_id, query)
+    focused = relevance.focus(query, scope)
+    expanded = relevance.alternatives(focused) if enable_query_expansion and mode != "vector" else ()
+    if not routes:
         return []
 
-    by_id: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        by_id[r["id"]] = dict(r)
-    for w in wiki_rows:
-        wd = dict(w)
-        wid = f"wiki:{wd['id']}"
-        by_id[wid] = {
-            "id": wid,
-            "raw_wiki_id": wd["id"],
-            "kb_id": wd["kb_id"],
-            "kb_name": kb_names.get(wd["kb_id"], "知识库"),
-            "doc_id": wd["id"],
-            "doc_title": f"Wiki · {wd['title']}",
-            "filename": wd["slug"],
-            "chunk_index": 0,
-            "chunk_type": "wiki",
-            "parent_chunk_id": "",
-            "content": wd["content"][:4000],
-            "tokenized_content": wd["tokenized_content"],
-            "answer_content": "",
-            "page_no": 0,
-            "section_title": "Wiki 维基页面",
-            "source_type": "wiki",
-            "embedding": wd["embedding"],
-            "embedding_dim": wd["embedding_dim"],
-        }
+    async def embed_query(key, model):
+        vecs = await model_client.embed_texts(model, [focused if scope.explicit else query])
+        if vecs.shape != (1, key[-1]) or not np.isfinite(vecs).all():
+            raise ValueError("查询向量与知识库维度不一致或包含无效值。")
+        return key, vecs[0]
 
-    def resolve_canonical(raw_row: dict[str, Any]) -> tuple[dict[str, Any], str]:
-        if raw_row["chunk_type"] == "generated_question" and raw_row["parent_chunk_id"]:
-            parent = by_id.get(raw_row["parent_chunk_id"])
-            if parent:
-                return parent, raw_row["content"]
-        return raw_row, ""
+    vectors = dict(await asyncio.gather(*(embed_query(k, m) for k, m in models.items())))
+    by_id, vector_rows, keyword_rows, graph_hits = await asyncio.to_thread(
+        _recall, focused, routes, vectors, tag_ids or [], doc_ids or [], folder_path.strip().rstrip("/"),
+        embedding_top_k, enable_mmr, scope, expanded)
+    if not by_id:
+        return []
 
-    # 1. Vector route (chunks + wiki pages)
-    vector_ranks: dict[str, tuple[float, int, str, np.ndarray | None]] = {}
-    if mode in ("hybrid", "vector") and emb_cfg:
-        q_vecs = await model_client.embed_texts(emb_cfg, [query])
-        if len(q_vecs) > 0:
-            q_vec = q_vecs[0]
-            q_dim = int(q_vec.shape[0])
-            cand_rows = [r for r in by_id.values() if r["embedding"] is not None and r["embedding_dim"] == q_dim]
-            if cand_rows:
-                mat = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in cand_rows])
-                sims = mat @ q_vec
-                order = np.argsort(-sims)
-                scored_list: list[tuple[str, float, str, np.ndarray | None]] = []
-                for idx in order:
-                    score = float(sims[idx])
-                    if score < vector_threshold:
-                        break
-                    r = cand_rows[int(idx)]
-                    canon, matched_q = resolve_canonical(r)
-                    scored_list.append(
-                        (
-                            canon["id"],
-                            score,
-                            matched_q,
-                            np.frombuffer(canon["embedding"], dtype=np.float32) if canon["embedding"] else None,
-                        )
-                    )
-                rank = 0
-                for cid, score, matched_q, cvec in scored_list:
-                    if cid in vector_ranks:
-                        continue
-                    rank += 1
-                    vector_ranks[cid] = (score, rank, matched_q, cvec)
-                    if rank >= embedding_top_k:
-                        break
+    matched_passages = {}
 
-    # 2. Keyword FTS5 route (chunks + wiki pages)
-    keyword_ranks: dict[str, tuple[float, int, str]] = {}
-    if mode in ("hybrid", "keyword"):
-        fts_query = db.sanitize_fts5_query(query)
-        if fts_query:
-            kb_ph = ",".join("?" for _ in kb_ids)
-            with db.db_session() as conn:
-                fts_rows = conn.execute(
-                    f"""
-                    SELECT f.chunk_id AS target_id, bm25(chunks_fts) AS raw_bm25
-                    FROM chunks_fts f
-                    WHERE chunks_fts MATCH ? AND f.kb_id IN ({kb_ph})
-                    ORDER BY raw_bm25 ASC
-                    LIMIT ?
-                    """,
-                    [fts_query, *kb_ids, embedding_top_k * 3],
-                ).fetchall()
-                wiki_fts_rows = []
-                if wiki_kb_ids:
-                    w_ph = ",".join("?" for _ in wiki_kb_ids)
-                    wiki_fts_rows = conn.execute(
-                        f"""
-                        SELECT ('wiki:' || f.page_id) AS target_id, bm25(wiki_pages_fts) AS raw_bm25
-                        FROM wiki_pages_fts f
-                        WHERE wiki_pages_fts MATCH ? AND f.kb_id IN ({w_ph})
-                        ORDER BY raw_bm25 ASC
-                        LIMIT ?
-                        """,
-                        [fts_query, *wiki_kb_ids, embedding_top_k],
-                    ).fetchall()
+    def canonical(cid):
+        row = by_id[cid]
+        if row["chunk_type"] == "child":
+            matched_passages.setdefault(row["parent_chunk_id"], row["content"])
+            return row["parent_chunk_id"], ""
+        if row["chunk_type"] == "generated_question":
+            return row["parent_chunk_id"], row["content"]
+        return cid, ""
 
-            combined_fts = list(fts_rows) + list(wiki_fts_rows)
-            combined_fts.sort(key=lambda r: float(r["raw_bm25"]))
-            query_tokens = set(db.tokenize_for_fts(query).split())
-            rank = 0
-            for fr in combined_fts:
-                raw_row = by_id.get(fr["target_id"])
-                if not raw_row:
-                    continue
-                pos_bm25 = max(0.0, -float(fr["raw_bm25"]))
-                bm25_norm = pos_bm25 / (pos_bm25 + 1.5)
-                doc_tokens = set((raw_row.get("tokenized_content") or "").split())
-                coverage = (len(query_tokens & doc_tokens) / len(query_tokens)) if query_tokens else 0.0
-                kw_score = max(bm25_norm, 0.85 * coverage)
-                if kw_score < keyword_threshold:
-                    continue
-                canon, matched_q = resolve_canonical(raw_row)
-                cid = canon["id"]
-                if cid in keyword_ranks:
-                    continue
-                rank += 1
-                keyword_ranks[cid] = (kw_score, rank, matched_q)
-                if rank >= embedding_top_k:
-                    break
+    pool_size = max(16, embedding_top_k * 3)
+    vector_ranks, keyword_ranks = {}, {}
+    for cid, score in sorted(vector_rows, key=lambda item: -item[1]):
+        if score < vector_threshold or cid not in by_id:
+            continue
+        target, question = canonical(cid)
+        if target in by_id and target not in vector_ranks:
+            vector_ranks[target] = (score, len(vector_ranks) + 1, question)
+            if len(vector_ranks) >= pool_size:
+                break
 
-    # 3. GraphRAG 1-hop entity/relation route
-    graph_hits: dict[str, str] = {}
-    if include_graph:
-        for cid, hint in graph_service.search_graph_chunk_ids(kb_ids, query, limit=10):
-            if cid in by_id:
-                graph_hits[cid] = hint
+    query_tokens = set(db.tokenize_for_fts(focused).split()) if keyword_rows else set()
+    expansion_tokens = set(expanded)
+    for cid, bm in sorted(keyword_rows, key=lambda item: item[1]):
+        if cid not in by_id:
+            continue
+        raw = max(0.0, -bm)
+        doc_tokens = set(by_id[cid]["tokenized_content"].split())
+        coverage = len(query_tokens & doc_tokens) / max(1, len(query_tokens))
+        score = max(raw / (raw + 1.5), 0.85 * coverage)
+        if expansion_tokens & doc_tokens:
+            score = max(score, 0.35 + 0.4 * coverage)
+        if score < keyword_threshold:
+            continue
+        target, question = canonical(cid)
+        if target in by_id and target not in keyword_ranks:
+            keyword_ranks[target] = (score, len(keyword_ranks) + 1, question)
+            if len(keyword_ranks) >= pool_size:
+                break
 
     # 4. Merge + RRF Fusion
     all_ids = set(vector_ranks.keys()) | set(keyword_ranks.keys()) | set(graph_hits.keys())
@@ -335,9 +329,10 @@ async def retrieve(
     max_possible_rrf = (1.0 / (rrf_k + 1.0)) * (2.0 if mode == "hybrid" else 1.0)
     merged: list[RetrievedChunk] = []
 
-    for cid in all_ids:
+    scorer = relevance.Scorer(query, focused, expanded)
+    for cid in sorted(all_ids):
         canon = by_id[cid]
-        v_score, v_rank, v_mq, cvec = vector_ranks.get(cid, (0.0, 0, "", None))
+        v_score, v_rank, v_mq = vector_ranks.get(cid, (0.0, 0, ""))
         k_score, k_rank, k_mq = keyword_ranks.get(cid, (0.0, 0, ""))
         g_hint = graph_hits.get(cid, "")
 
@@ -359,10 +354,21 @@ async def retrieve(
             sources.append("wiki")
 
         base_score = rrf_norm if mode == "hybrid" else (v_score if mode == "vector" else k_score)
+        evidence = scorer.score(canon["content"] + " " + canon["answer_content"])
+        if mode == "hybrid":
+            # RRF rewards agreement, but close neighboring ranks need evidence to break ties.
+            base_score = 0.40 * rrf_norm + 0.25 * v_score + 0.35 * evidence
+        elif mode == "keyword":
+            base_score = 0.5 * k_score + 0.5 * evidence
+        if cid in matched_passages:
+            sources.append("child")
+        if any(term in canon["content"] for term in expanded):
+            sources.append("expansion")
         if g_hint:
             base_score = min(1.0, max(base_score + 0.18, 0.45))
 
-        if cvec is None and canon.get("embedding"):
+        cvec = None
+        if canon.get("embedding") and routes[canon["kb_id"]]["model"] is not None:
             cvec = np.frombuffer(canon["embedding"], dtype=np.float32)
 
         merged.append(
@@ -387,6 +393,13 @@ async def retrieve(
                 rerank_score=0.0,
                 final_score=round(base_score, 4),
                 match_sources=sources,
+                evidence_score=round(evidence, 4),
+                matched_passage=matched_passages.get(cid, ""),
+                school=canon.get("school", ""), cohort=canon.get("cohort", ""),
+                scope_label=" · ".join(x for x in (
+                    canon.get("school"), (canon.get("cohort") or "") + "届" if canon.get("cohort") else "",
+                    (canon.get("edition") or "") + "年版" if canon.get("edition") else "",
+                    "历史资料" if canon.get("historical") else "") if x),
                 _vec=cvec,
             )
         )
@@ -397,7 +410,7 @@ async def retrieve(
     # 5. Rerank + Composite Score
     if enable_rerank and rerank_cfg and candidates:
         docs_for_rerank = [
-            f"{c.content}\n{c.answer_content}".strip() if c.answer_content else c.content
+            "\n".join(x for x in (c.scope_label, c.doc_title, c.section_title, c.content, c.answer_content) if x)
             for c in candidates
         ]
         reranked = await model_client.rerank_documents(rerank_cfg, query, docs_for_rerank, top_n=len(candidates))
@@ -417,20 +430,20 @@ async def retrieve(
 
     target_limit = rerank_top_k if (enable_rerank and rerank_cfg) else embedding_top_k
     if enable_mmr and candidates:
-        candidates = _apply_mmr(candidates, limit=target_limit)
+        candidates = await asyncio.to_thread(_apply_mmr, candidates, target_limit)
     else:
         candidates = candidates[:target_limit]
 
     # 6. Optional neighbor context expansion for text chunks
     if expand_neighbors and candidates:
-        with db.db_session() as conn:
+        with db.read_session() as conn:
             for item in candidates:
                 if item.chunk_type in ("faq", "wiki"):
                     continue
                 neighbors = conn.execute(
                     """
                     SELECT chunk_index, content FROM chunks
-                    WHERE doc_id = ? AND chunk_type = 'text' AND chunk_index IN (?, ?)
+                    WHERE doc_id = ? AND chunk_type = 'text' AND enable_status='enabled' AND chunk_index IN (?, ?)
                     ORDER BY chunk_index
                     """,
                     (item.doc_id, item.chunk_index - 1, item.chunk_index + 1),

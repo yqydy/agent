@@ -22,6 +22,7 @@ const rerankModelId = ref('');
 const rerankTopK = ref(10);
 const rerankThreshold = ref(0.3);
 const enableMmr = ref(true);
+const expandQuery = ref(true);
 const includeWiki = ref(true);
 const includeGraph = ref(true);
 
@@ -75,6 +76,7 @@ async function runTest() {
         rerank_top_k: rerankTopK.value,
         rerank_threshold: rerankThreshold.value,
         enable_mmr: enableMmr.value,
+        enable_query_expansion: expandQuery.value,
         include_wiki: includeWiki.value,
         include_graph: includeGraph.value,
       }),
@@ -106,6 +108,7 @@ async function runTest() {
           </select>
         </div>
 
+        <label v-if="mode !== 'vector'"><input v-model="expandQuery" type="checkbox" /> 扩展相近问法</label>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
           <div>
             <label class="field-label">召回 Top-K</label>
@@ -217,6 +220,8 @@ async function runTest() {
             <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
               <span class="badge badge-accent">Top {{ idx + 1 }}</span>
               <strong style="font-size: 13.5px;">{{ hit.doc_title }}</strong>
+              <span v-if="hit.scope_label" class="badge badge-green">{{ hit.scope_label }}</span>
+              <span v-if="hit.match_sources.includes('expansion')" class="badge">近义词命中</span>
               <span v-if="hit.page_no" class="badge">第 {{ hit.page_no }} 页</span>
               <span v-if="hit.section_title" class="badge">{{ hit.section_title }}</span>
               <span v-if="hit.matched_question && hit.match_sources.includes('generated_question')" class="badge badge-blue">关联问题命中</span>
@@ -236,11 +241,16 @@ async function runTest() {
           <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; font-size: 11.5px;">
             <span class="badge badge-accent">综合分 {{ hit.final_score.toFixed(4) }}</span>
             <span class="badge">向量 {{ hit.vector_score.toFixed(4) }}</span>
-            <span class="badge">BM25 {{ hit.keyword_score.toFixed(4) }}</span>
+            <span class="badge">关键词 {{ hit.keyword_score.toFixed(4) }}</span>
+            <span class="badge">原文匹配 {{ hit.evidence_score.toFixed(4) }}</span>
             <span class="badge">RRF {{ hit.rrf_score.toFixed(4) }}</span>
             <span v-if="hit.rerank_score" class="badge badge-green">Rerank {{ hit.rerank_score.toFixed(4) }}</span>
           </div>
 
+          <details v-if="hit.matched_passage" style="margin-bottom: 8px; font-size: 13px;">
+            <summary>查看匹配的子段</summary>
+            <p>{{ hit.matched_passage }}</p>
+          </details>
           <div v-if="hit.matched_question" style="font-size: 12px; color: #1e40af; margin-bottom: 6px;">
             命中生成问法：{{ hit.matched_question }}
           </div>

@@ -5,10 +5,47 @@ import base64
 import json
 import re
 import time
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, AsyncIterator
 
 import httpx
 import numpy as np
+
+
+_async_pool: httpx.AsyncClient | None = None
+_sync_pool: httpx.Client | None = None
+
+
+@asynccontextmanager
+async def connection_pools():
+    """One application lifespan owns the pools. Credentials and timeouts stay per request."""
+    global _sync_pool, _async_pool
+    limits = httpx.Limits(max_connections=32, max_keepalive_connections=12, keepalive_expiry=60)
+    with httpx.Client(limits=limits) as sync_client:
+        async with httpx.AsyncClient(limits=limits) as async_client:
+            _sync_pool, _async_pool = sync_client, async_client
+            try:
+                yield
+            finally:
+                _sync_pool = _async_pool = None
+
+
+@asynccontextmanager
+async def async_client():
+    if _async_pool is not None:
+        yield _async_pool
+    else:
+        async with httpx.AsyncClient() as client:
+            yield client
+
+
+@contextmanager
+def _sync_client():
+    if _sync_pool is not None:
+        yield _sync_pool
+    else:
+        with httpx.Client() as client:
+            yield client
 
 
 def _clean_base_url(base_url: str) -> str:
@@ -118,12 +155,12 @@ async def embed_texts(
     headers = _auth_headers(model_cfg.get("api_key", ""))
     all_vecs: list[list[float]] = []
     batch_size = 16
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+    async with async_client() as client:
         for i in range(0, len(texts), batch_size):
             batch = [t[:8000] if t else " " for t in texts[i : i + batch_size]]
             resp = await client.post(
                 url,
-                headers=headers,
+                headers=headers, timeout=timeout,
                 json={"model": model_cfg["model_name"], "input": batch},
             )
             if resp.status_code >= 400:
@@ -148,12 +185,12 @@ def embed_texts_sync(model_cfg: dict[str, Any], texts: list[str], timeout: float
     headers = _auth_headers(model_cfg.get("api_key", ""))
     all_vecs: list[list[float]] = []
     batch_size = 16
-    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+    with _sync_client() as client:
         for i in range(0, len(texts), batch_size):
             batch = [t[:8000] if t else " " for t in texts[i : i + batch_size]]
             resp = client.post(
                 url,
-                headers=headers,
+                headers=headers, timeout=timeout,
                 json={"model": model_cfg["model_name"], "input": batch},
             )
             if resp.status_code >= 400:
@@ -180,10 +217,10 @@ async def chat_completion(
     """Non-streaming chat completion helper."""
     url = _endpoint(model_cfg["base_url"], "/chat/completions")
     headers = _auth_headers(model_cfg.get("api_key", ""))
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+    async with async_client() as client:
         resp = await client.post(
             url,
-            headers=headers,
+            headers=headers, timeout=timeout,
             json={
                 "model": model_cfg["model_name"],
                 "messages": messages,
@@ -210,10 +247,10 @@ def chat_completion_sync(
     """Synchronous chat completion helper for background ingestion tasks."""
     url = _endpoint(model_cfg["base_url"], "/chat/completions")
     headers = _auth_headers(model_cfg.get("api_key", ""))
-    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+    with _sync_client() as client:
         resp = client.post(
             url,
-            headers=headers,
+            headers=headers, timeout=timeout,
             json={
                 "model": model_cfg["model_name"],
                 "messages": messages,
@@ -240,11 +277,11 @@ async def chat_completion_stream(
     url = _endpoint(model_cfg["base_url"], "/chat/completions")
     headers = _auth_headers(model_cfg.get("api_key", ""))
     splitter = ThinkStreamSplitter()
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+    async with async_client() as client:
         async with client.stream(
             "POST",
             url,
-            headers=headers,
+            headers=headers, timeout=timeout,
             json={
                 "model": model_cfg["model_name"],
                 "messages": messages,
@@ -304,8 +341,8 @@ async def rerank_documents(
         "top_n": min(top_n, len(documents)),
         "return_documents": False,
     }
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-        resp = await client.post(url, headers=headers, json=payload)
+    async with async_client() as client:
+        resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
         if resp.status_code >= 400:
             raise ValueError(f"Rerank 模型调用失败（HTTP {resp.status_code}）：{_extract_error_detail(resp)}")
         data = resp.json()

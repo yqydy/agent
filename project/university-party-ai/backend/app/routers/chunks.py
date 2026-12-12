@@ -106,6 +106,11 @@ def update_chunk(chunk_id: str, payload: ChunkUpdate):
         now = db.utc_now()
 
         if new_content != cur["content"]:
+            # Never return stale derived text after an edit, including if embedding fails.
+            conn.execute("DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE parent_chunk_id=?)", (chunk_id,))
+            conn.execute("DELETE FROM chunks WHERE parent_chunk_id=?", (chunk_id,))
+            db.delete_chunk_fts(conn, chunk_id)
+            conn.execute("UPDATE chunks SET tokenized_content='',embedding=NULL,embedding_dim=0 WHERE id=?", (chunk_id,))
             conn.execute(
                 "INSERT INTO chunk_revisions (id, chunk_id, previous_content, new_content, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (str(uuid.uuid4()), chunk_id, cur["content"], new_content, payload.note.strip(), now),
